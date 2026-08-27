@@ -261,7 +261,18 @@ if __name__ == '__main__':
                     else:
                         loss_details[key] = value
             
-            accelerator.backward(loss_dict['objective'])
+            # accelerator.backward(loss_dict['objective'])
+            # progress_bar.set_postfix(**loss_details)
+            objective = loss_dict['objective']
+            # ── probe guard: ~18% of batches sample an EMPTY camera-prior set;
+            # then the tiny trainable groups (anchor_gate / gate_mlp / injection
+            # adapters) are outside the graph and objective has no grad_fn.
+            # Tether backward with a zero-valued term over trainable params so
+            # every rank always runs backward (DDP stays in sync; grads are 0).
+            if not objective.requires_grad:
+                tether = sum(p.sum() for p in model.parameters() if p.requires_grad)
+                objective = objective + 0.0 * tether
+            accelerator.backward(objective)
             progress_bar.set_postfix(**loss_details)
             
             # Optimizer step with gradient accumulation

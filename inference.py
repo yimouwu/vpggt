@@ -320,7 +320,7 @@ def main():
     print("Initializing and loading VPGGT model...")
     model = VPGGT()
     # Load weights from local checkpoints
-    state_dict = load_file("checkpoints/VPGGT.safetensors")
+    state_dict = load_file("checkpoints/OmniVGGT.safetensors") # VPGGT.safetensors
     model.load_state_dict(state_dict, strict=True)
     model.to(device).eval()
 
@@ -346,8 +346,8 @@ def main():
         'intrinsics': intrinsics.to(device),
         'depth': depthmaps.to(device),
         'mask': masks.to(device),
-        'depth_gt_index': depth_indices,
-        'camera_gt_index': camera_indices
+        'depth_prior_index': depth_indices,
+        'camera_prior_index': camera_indices
     }
 
     # Run inference

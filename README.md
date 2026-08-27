@@ -24,7 +24,7 @@
 
 ## 🔍 Overview
 
-**VPGGT** is a spatial foundation model that integrates **vision priors** (depth, camera intrinsics, pose) into the Visual Geometry Grounded Transformer framework via a dual-pathway **Prior Connection** mechanism. It achieves state-of-the-art performance on 3D reconstruction, depth estimation, and camera pose recovery across diverse scene types — with graceful degradation as prior quality varies.
+**VPGGT** is a embodied foundation model that integrates **vision priors** (depth, camera intrinsics, pose) into the Visual Geometry Grounded Transformer framework via a dual-pathway **Prior Connection** mechanism. It achieves state-of-the-art performance on 3D reconstruction, depth estimation, and camera pose recovery across diverse scene types — with graceful degradation as prior quality varies.
 
 ---
 
@@ -71,8 +71,8 @@ inputs = {
     'intrinsics':       intrinsics.to(device),
     'depth':            depthmaps.to(device),
     'mask':             masks.to(device),
-    'depth_gt_index':   depth_indices,
-    'camera_gt_index':  camera_indices,
+    'depth_prior_index':   depth_indices,
+    'camera_prior_index':  camera_indices,
 }
 
 with torch.no_grad():

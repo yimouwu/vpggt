@@ -1,80 +1,123 @@
 """Physical sensor models for pose-prior corruption (VPGGT).
 
-Corrupts a FULL trajectory of c2w poses in TIME ORDER on the raw metric
-scale, BEFORE any sampling / first-frame alignment / normalization
-(corruption-first). Drift is therefore physically consistent between any
-two frames later sampled into a batch: frames far apart in time disagree
-more, exactly as on a real platform.
+Corrupts a FULL trajectory of c2w poses in TIME ORDER on the raw metric scale,
+BEFORE any sampling / first-frame alignment / normalization (corruption-first).
 
-Platform families (field interviews + datasheets):
-  uav_imu  : pure-inertial dead reckoning (drone / handheld without vision).
-             yaw drifts with TIME (gyro bias, unobservable); roll/pitch
-             gravity-bounded; translation error grows with TIME
-             (constant velocity bias + white noise).
-  av_wheel : automotive wheel odometry + gyro. Translation error grows with
-             DISTANCE (wheel scale bias; ZUPT freezes position at rest);
-             yaw drifts with TIME; roll/pitch gravity-bounded.
-  em_iid   : electromagnetic / optical tracker (endoscopy, mocap). Every
-             frame solved independently -> i.i.d., drift-free.
+Families are named by their ERROR LAW, not by platform, because the law is what
+the network must learn to discount and because a single dataset (TartanAir)
+contains randomized aerial, ground and handheld motion:
 
-Each drift error = per-sequence constant BIAS (the "proportional to
-time/distance" component) + per-frame WHITE noise (the sqrt-t component).
+  drift_time     pure inertial dead reckoning. Yaw is unobservable and drifts
+                 with TIME (gyro bias); roll and pitch are gravity-bounded;
+                 translation error grows with TIME (velocity bias from
+                 accelerometer bias double integration), so the platform drifts
+                 even at hover.
+  drift_distance wheel odometry aided by a gyro. Translation error grows with
+                 DISTANCE (wheel scale error) and a zero-velocity update freezes
+                 position at rest; yaw still drifts with time.
+  iid            electromagnetic or optical tracker. Every frame is solved
+                 independently, so the error is i.i.d. and drift free.
+
+Each drift error = per-sequence constant BIAS (the component proportional to
+time or distance) + per-frame WHITE noise (the sqrt-t component). On top of
+that a per-sequence GRADE multiplier is drawn log-uniformly, modelling the fact
+that different deployments carry different device classes; this is what gives
+the network a continuum of prior qualities instead of a single operating point.
 """
-
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 
 SENSOR_PROFILES = {
-    # NDI-Aurora-class EM tracker: sub-mm, sub-degree, isotropic, iid
-    "em_iid": dict(
-        mode="em_iid",
-        pos_std=0.0002,                      # m, per-frame, per-axis
-        ang_std=np.radians(0.3),             # rad, per-frame, per-axis
+    # Pure inertial, consumer flight-controller class (Bosch BMI088 order:
+    # gyro 0.014 deg/s/sqrt(Hz), calibrated turn-on bias ~0.1 deg/s; accel
+    # 175 ug/sqrt(Hz), turn-on bias ~3 mg). Covers randomized aerial, legged
+    # and handheld motion; the platform is irrelevant, the error law is not.
+    "inertial_consumer": dict(
+        mode="drift_time",
+        # Calibrated against the v5 measurement-level strap-down on TartanAir-V2
+        # (scripts/validate_imu_channels, W=24/W=6 two-component fit). The
+        # constants absorb the 100 Hz integration floor, which is part of what
+        # any real strap-down window prior carries.
+        yaw_bias_std=0.00437,                  # rad/s   (fit)
+        yaw_white_std=0.00192,                 # rad per frame @10fps (fit)
+        rp_white_std=np.radians(0.02),
+        vel_bias_std=0.076,                    # m/s     (fit)
+        pos_white_std=0.001,                   # m per frame @10fps, small floor
     ),
-    # tactical-grade drone / handheld pure-inertial
-    "uav_imu": dict(
-        mode="uav_imu",
-        yaw_bias_std=np.radians(0.5) / 60.0, # rad/s  (~0.5 deg/min class)
-        yaw_white_std=np.radians(0.05),      # rad per frame
-        rp_white_std=np.radians(0.02),       # rad per frame (gravity-bounded)
-        vel_bias_std=0.02,                   # m/s   (accel-bias double integration)
-        pos_white_std=0.005,                 # m per frame
+    # Handheld consumer inertial without any visual fix; drift magnitudes are
+    # consistent with raw double-integration studies (RIDI, RoNIN).
+    "inertial_handheld": dict(
+        mode="drift_time",
+        yaw_bias_std=np.radians(1.0) / 60.0,
+        yaw_white_std=np.radians(0.08),
+        rp_white_std=np.radians(0.03),
+        vel_bias_std=0.0045,
+        pos_white_std=0.0009,
     ),
-    # automotive wheel odometry + gyro (+ZUPT)
-    "av_wheel": dict(
-        mode="av_wheel",
-        yaw_bias_std=np.radians(0.3) / 60.0, # rad/s
-        yaw_white_std=np.radians(0.03),      # rad per frame
-        rp_white_std=np.radians(0.02),       # rad per frame (gravity-bounded)
-        scale_bias_std=0.01,                 # unitless (1% wheel-scale error)
-        trans_frac_white=0.01,               # white noise proportional to step
-        pos_floor=0.0005,                    # m, tiny floor (sensor resolution)
+    # Automotive wheel odometry plus gyro, with ZUPT. Wheel scale error of the
+    # ~1% class follows the UMBmark characterization (Borenstein & Feng 1996).
+    "odometric_wheel": dict(
+        mode="drift_distance",
+        yaw_bias_std=np.radians(0.3) / 60.0,
+        yaw_white_std=np.radians(0.03),
+        rp_white_std=np.radians(0.02),
+        scale_bias_std=0.01,                   # unitless
+        trans_frac_white=0.01,                 # white noise proportional to step
+        pos_floor=0.0005,                      # m, sensor resolution floor
+    ),
+    "em_tracker": dict(
+        mode="iid",
+        # ══ Idealized short-range 6-DoF tracker (mechanism-paper setting). ══
+        # This work studies the LIGHT-noise regime by construction; sigma is set
+        # so that 30 Hz endoscopic micro-motion (median step 0.04-0.2 mm) stays
+        # light over a 24-frame window. Real EM trackers (e.g. NDI Aurora,
+        # 0.48 mm RMS) are 5-15x noisier at this step size and fall into the
+        # heavy regime that our formulation explicitly excludes: in deployment
+        # such frames are dropped by a motion-aware gate (future work; drop
+        # strategies for unreliable priors are established practice).
+        pos_std=0.00003,                       # m per axis (30 um)
+        ang_std=np.radians(0.05),              # rad per axis
     ),
 }
+
+# Per-sequence device-grade multiplier. A deployment does not change its IMU
+# between frames, but different deployments carry different device classes;
+# drawing one multiplier per sequence exposes the network to a continuum of
+# prior qualities without inventing scene-dependent sensor physics.
+GRADE_LOG_RANGE = (np.log(0.6), np.log(1.8)) #(np.log(0.4), np.log(2.5))
+
+_SCALED_KEYS = ("yaw_bias_std", "yaw_white_std", "rp_white_std", "vel_bias_std",
+                "pos_white_std", "scale_bias_std", "trans_frac_white",
+                "pos_floor", "pos_std", "ang_std")
+
+
+def draw_grade(profile: dict, rng: np.random.Generator) -> dict:
+    """One log-uniform severity multiplier per sequence, applied to every sigma."""
+    g = float(np.exp(rng.uniform(*GRADE_LOG_RANGE)))
+    out = dict(profile)
+    for k in _SCALED_KEYS:
+        if k in out:
+            out[k] = out[k] * g
+    out["_grade"] = g
+    return out
 
 
 def corrupt_trajectory(c2w: np.ndarray, profile: dict,
                        timestamps: np.ndarray = None,
                        default_dt: float = 1.0 / 30.0,
-                       rng: np.random.Generator = None) -> np.ndarray:
-    """Corrupt a time-ordered trajectory.
-
-    Args:
-        c2w:        [N,4,4] float64 camera-to-world poses, TIME-ORDERED.
-        profile:    entry of SENSOR_PROFILES.
-        timestamps: [N] seconds; None -> uniform default_dt.
-        rng:        numpy Generator (seeded by caller for reproducibility).
-    Returns:
-        [N,4,4] corrupted c2w.
-    """
+                       rng: np.random.Generator = None,
+                       sample_grade: bool = True) -> np.ndarray:
+    """Corrupt a time-ordered trajectory. c2w: [N,4,4] float64, TIME-ORDERED."""
     rng = rng or np.random.default_rng()
+    if sample_grade:
+        profile = draw_grade(profile, rng)
     mode = profile["mode"]
-    if mode == "em_iid":
+    if mode == "iid":
         return _corrupt_iid(c2w, profile, rng)
-    if mode in ("uav_imu", "av_wheel"):
+    if mode in ("drift_time", "drift_distance"):
         return _corrupt_drift(c2w, profile, timestamps, default_dt, rng,
-                              distance_scaled=(mode == "av_wheel"))
+                              distance_scaled=(mode == "drift_distance"))
     raise ValueError(f"unknown mode {mode}")
 
 
@@ -97,25 +140,31 @@ def _corrupt_drift(c2w, profile, timestamps, default_dt, rng, distance_scaled):
     vel_bias = rng.normal(0.0, profile.get("vel_bias_std", 0.0), size=3)  # m/s (uav)
     scale_bias = rng.normal(0.0, profile.get("scale_bias_std", 0.0))      # unitless (av)
 
+    REF_DT = 0.1   # constants are specified at the 10 fps reference rate      # ══ FIX: fps-aware white noise ══
     for k in range(1, N):
         dt_sec = float(timestamps[k] - timestamps[k - 1]) if timestamps is not None else default_dt
-        T_rel = np.linalg.inv(c2w[k - 1]) @ c2w[k]                      # k-1 -> k
+        w_scale = np.sqrt(dt_sec / REF_DT)      # white terms are per sqrt-time  # ══ FIX ══
+        T_rel = np.linalg.inv(c2w[k - 1]) @ c2w[k]
         step = float(np.linalg.norm(T_rel[:3, 3]))
 
         # rotation: yaw = bias*dt (∝t) + white; roll/pitch = small white only
-        d_yaw = yaw_rate_bias * dt_sec + rng.normal(0.0, profile["yaw_white_std"])
-        d_pitch = rng.normal(0.0, profile["rp_white_std"])
-        d_roll = rng.normal(0.0, profile["rp_white_std"])
+        d_yaw = yaw_rate_bias * dt_sec + rng.normal(0.0, profile["yaw_white_std"] * w_scale)   
+        d_pitch = rng.normal(0.0, profile["rp_white_std"] * w_scale)                           
+        d_roll = rng.normal(0.0, profile["rp_white_std"] * w_scale)                            
         dR = Rotation.from_euler("ZYX", [d_yaw, d_pitch, d_roll]).as_matrix()
 
         # translation
         if distance_scaled:
-            # wheel car: scale bias ∝ step + white ∝ step (+floor); ZUPT: step≈0 -> error≈0
-            sig = profile["trans_frac_white"] * step + profile["pos_floor"]
+            # wheel odometry: scale bias and white noise are proportional to the step.
+            # The resolution floor only applies while the wheels actually turn; a
+            # parked platform reports zero translation error (true ZUPT), while yaw
+            # keeps drifting through the gyro bias above.
+            floor = profile["pos_floor"] if step > 5.0 * profile["pos_floor"] else 0.0   # ══ FIX (ZUPT) ══
+            sig = profile["trans_frac_white"] * step + floor
             d_t = scale_bias * T_rel[:3, 3] + rng.normal(0.0, sig, size=3)
         else:
-            # pure IMU: velocity bias ∝ dt + white per frame; drifts even at hover
-            d_t = vel_bias * dt_sec + rng.normal(0.0, profile["pos_white_std"], size=3)
+            # pure IMU: velocity bias ∝ dt + white per sqrt-time; drifts even at hover
+            d_t = vel_bias * dt_sec + rng.normal(0.0, profile["pos_white_std"] * w_scale, size=3)
 
         T_noisy = T_rel.copy()
         T_noisy[:3, :3] = dR @ T_rel[:3, :3]

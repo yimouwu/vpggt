@@ -122,7 +122,7 @@ class TarTanAirDUSt3R(BaseStereoViewDataset):
                 self.all_rgb_paths.extend(sorted(glob.glob(os.path.join(rgb_path, '*.png'))))
                 # self.all_mask_paths.extend(sorted(glob.glob(os.path.join(mask_path, '*mask.npy'))))
                 self.all_depth_paths.extend(sorted(glob.glob(os.path.join(depth_path, '*depth.npy'))))
-                seq_annotaions_path = sorted(glob.glob(os.path.join(caminfo_path, '*.npz')))
+                seq_annotaions_path = sorted(glob.glob(os.path.join(caminfo_path, '*_cam.npz')))  # seq_annotaions_path = sorted(glob.glob(os.path.join(caminfo_path, '*.npz')))
                 self.all_annotations.extend(seq_annotaions_path)
                 
                 N = len(self.full_idxs)

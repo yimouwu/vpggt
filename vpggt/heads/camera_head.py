@@ -21,6 +21,27 @@ class CameraHead(nn.Module):
     CameraHead predicts camera parameters from token representations using iterative refinement.
 
     It applies a series of transformer blocks (the "trunk") to dedicated camera tokens.
+    
+    ───────────────────── Prior Residual Connection ──────────────────────────────
+    Iteration 0 ALWAYS runs bitwise as the base model (adaLN condition = learned empty 
+    pose token, no additive base), with or without a prior. On anchored frames its only
+    extra role is to supply the per-item translation-gauge scalar s (norm only, 
+    never direction). AFTER iteration 0 is logged, the prediction on anchored frames
+    is REPLACED in closed form by the rescaled prior (the anchor, detached); 
+    iterations 1..3 then refine it under their pretraining contract (condition = current estimate,
+    output = additive correction). Every pathway performs exactly the job it was pretrained for;
+    the single new operation is a zero-parameter output swap.
+
+    Identity-initialized extensions:
+      anchor_gate / gate_trainable : per-iteration (1..3) per-channel factor on
+          the refinement DELTAS only; the anchor coefficient is pinned to 1
+          (the identity path is never gated). 1.0 -> bitwise A1;
+          0.0 -> return the anchor exactly (M* self-check). Buffer by default,
+          nn.Parameter when gate_trainable (27 scalars, probe-gamma / A3).
+      use_innov_cond : A2, adds psi(m*(pred - anchor)) to the adaLN condition,
+          psi zero-init (explicit innovation channel).
+      use_innov_gate : A3+, input-dependent gate 1 + tanh(g([delta, innov])),
+          g zero-init ('learned Kalman gain', identity at init).
     """
 
     def __init__(
@@ -34,7 +55,12 @@ class CameraHead(nn.Module):
         trans_act: str = "linear",
         quat_act: str = "linear",
         fl_act: str = "relu",  # Field of view activations: ensures FOV values are positive.
-        use_prior_init: bool = False,
+        use_prior_init: bool = False,  # A1 - prior residual connection 
+        # prior_anchor_mode: str = "gauge_aligned",   # {"raw","gauge_aligned","rot_fov"}
+        anchor_gate=1.0,               # scalar or (t, r, f); identity default
+        gate_trainable: bool = False,      # ── A3 probe-gamma
+        use_innov_cond: bool = False,      # ── A2
+        use_innov_gate: bool = False,      # ── A3+
     ):
         super().__init__()
 
@@ -66,6 +92,7 @@ class CameraHead(nn.Module):
         self.trunk_norm = nn.LayerNorm(dim_in)
 
         # Learnable empty camera pose token.
+        # NOTE: attribute names 'Learnable empty camera pose token' below are checkpoint keys, do not rename.
         self.empty_pose_tokens = nn.Parameter(torch.zeros(1, 1, self.target_dim))
         self.embed_pose = nn.Linear(self.target_dim, dim_in)
 
@@ -81,8 +108,39 @@ class CameraHead(nn.Module):
             drop=0,
         )
         
-        # Deep Prior Learning flags
+        # prior residual connection flags
         self.use_prior_init = use_prior_init
+
+        # A3 static gate on refinement deltas (iterations 1..3): [3, 1, 1, 9].
+        # Sized for the default 4-iteration head; iteration 0 has no gated
+        # delta (it supplies the gauge and is then replaced by the anchor).
+        gt_, gr_, gf_ = (tuple(anchor_gate) if isinstance(anchor_gate, (tuple, list))
+                         else (float(anchor_gate),) * 3)
+        gate_init = torch.tensor([gt_] * 3 + [gr_] * 4 + [gf_] * 2,
+                                 dtype=torch.float32).view(1, 1, 1, 9).repeat(3, 1, 1, 1)
+        if gate_trainable:
+            self.anchor_gate_vec = nn.Parameter(gate_init)
+        else:
+            self.register_buffer("anchor_gate_vec", gate_init, persistent=False)
+
+        # A2 innovation conditioning: zero-init => step-0 bitwise baseline.
+        self.use_innov_cond = use_innov_cond
+        if use_innov_cond:
+            self.embed_innov = nn.Linear(self.target_dim, dim_in, bias=True)
+            nn.init.zeros_(self.embed_innov.weight)
+            nn.init.zeros_(self.embed_innov.bias)
+
+        # A3+ input-dependent gate: reads the proposed correction and the
+        # innovation, outputs a per-channel factor in (0, 2), identity at init.
+        self.use_innov_gate = use_innov_gate
+        if use_innov_gate:
+            self.gate_mlp = nn.Sequential(
+                nn.Linear(3 * self.target_dim, 32, bias=True),   # [delta, innov, disparity]
+                nn.SiLU(),
+                nn.Linear(32, self.target_dim, bias=True),
+            )
+            nn.init.zeros_(self.gate_mlp[-1].weight)
+            nn.init.zeros_(self.gate_mlp[-1].bias)
 
     def forward(self, aggregated_tokens_list: list, num_iterations: int = 4, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
         """
@@ -92,8 +150,8 @@ class CameraHead(nn.Module):
             aggregated_tokens_list (list): List of token tensors from the network;
                 the last tensor is used for prediction.
             num_iterations (int, optional): Number of iterative refinement steps. Defaults to 4.
-            prior_pose_enc (torch.Tensor, optional): Prior camera pose encoding. Defaults to None.
-            prior_mask (torch.Tensor, optional): Mask for prior camera pose encoding. Defaults to None.
+            prior_pose_enc (torch.Tensor, optional): Prior camera pose encoding [B,S,9].   
+            prior_mask (torch.Tensor, optional): 1 on frames carrying a prior [B,S].       
 
         Returns:
             list: A list of predicted camera encodings (post-activation) from each iteration.
@@ -111,38 +169,28 @@ class CameraHead(nn.Module):
     def trunk_fn(self, pose_tokens: torch.Tensor, num_iterations: int, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
         """
         Iteratively refine camera pose predictions.
-
-        Args:
-            pose_tokens (torch.Tensor): Normalized camera tokens with shape [B, 1, C].
-            num_iterations (int): Number of refinement iterations.
-            prior_pose_enc (torch.Tensor, optional): Prior camera pose encoding. Defaults to None.
-            prior_mask (torch.Tensor, optional): Mask for prior camera pose encoding. Defaults to None.
-
-        Returns:
-            list: List of activated camera encodings from each iteration.
         """
-        B, S, C = pose_tokens.shape  # [B, S, C]; frames attend to each other inside the trunk. S is expected to be 1.
-        # pred_pose_enc = None
+        B, S, C = pose_tokens.shape  # S is expected to be 1.    # [B, S, C]; the trunk attends ACROSS the S frames.
+        pred_pose_enc = None
         pred_pose_enc_list = []
         
-        if self.use_prior_init and prior_pose_enc is not None and prior_mask is not None:
-            m = prior_mask.to(pose_tokens.dtype).unsqueeze(-1)            # [B,S,1]
-            prior = prior_pose_enc.to(pose_tokens.dtype)
-            base_0 = m * prior
-            cond_0 = m * prior + (1.0 - m) * self.empty_pose_tokens.expand(B, S, -1)
-        else:
-            base_0 = None                                                  # original path
-            cond_0 = self.empty_pose_tokens.expand(B, S, -1)
+        # ── anchor state. ──
+        anchor_on = (self.use_prior_init and prior_pose_enc is not None
+                     and prior_mask is not None and bool(prior_mask.any()))
+        m = prior_mask.to(pose_tokens.dtype).unsqueeze(-1) if anchor_on else None   # [B,S,1]
+        prior = prior_pose_enc.to(pose_tokens.dtype) if anchor_on else None
+        anchor = None
 
-        pred_pose_enc = None
-        for _ in range(num_iterations):
-            # it = 0: condition on the anchor (prior-conditioned gate, the learned "Kalman gain" reads the visual evidence relative to the sensed prior for free), instead of using a learned empty pose for the first iteration.
+        for it in range(num_iterations):
+            # Use a learned empty pose for the first iteration.
             if pred_pose_enc is None:
-                module_input = self.embed_pose(cond_0) # module_input = self.embed_pose(self.empty_pose_tokens.expand(B, S, -1))
+                module_input = self.embed_pose(self.empty_pose_tokens.expand(B, S, -1))
             else:
                 # Detach the previous prediction to avoid backprop through time.
                 pred_pose_enc = pred_pose_enc.detach()
                 module_input = self.embed_pose(pred_pose_enc)
+                if self.use_innov_cond and anchor is not None:
+                    module_input = module_input + self.embed_innov(m * (pred_pose_enc - anchor))
 
             # Generate modulation parameters and split them into shift, scale, and gate components.
             shift_msa, scale_msa, gate_msa = self.poseLN_modulation(module_input).chunk(3, dim=-1)
@@ -156,7 +204,17 @@ class CameraHead(nn.Module):
             pred_pose_enc_delta = self.pose_branch(self.trunk_norm(pose_tokens_modulated))
 
             if pred_pose_enc is None:
-                pred_pose_enc = pred_pose_enc_delta if base_0 is None else base_0 + pred_pose_enc_delta # pred_pose_enc = pred_pose_enc_delta
+                pred_pose_enc = pred_pose_enc_delta
+            elif anchor is not None:                                    # gated residual
+                # Anchored frames: delta may be gated; the anchor term is never
+                # gated. Identity gate (all ones) reproduces plain addition bitwise.
+                gi = min(it - 1, self.anchor_gate_vec.shape[0] - 1)   # was hard-coded [it-1]
+                g = self.anchor_gate_vec[gi].to(pred_pose_enc.dtype)           # [1,1,9]
+                if self.use_innov_gate:                                 
+                    innov = m * (pred_pose_enc - anchor)
+                    g = g * (1.0 + torch.tanh(self.gate_mlp(
+                        torch.cat([pred_pose_enc_delta, innov, disparity], dim=-1))))
+                pred_pose_enc = pred_pose_enc + (m * g + (1.0 - m)) * pred_pose_enc_delta
             else:
                 pred_pose_enc = pred_pose_enc + pred_pose_enc_delta
 
@@ -168,8 +226,26 @@ class CameraHead(nn.Module):
                 fl_act=self.fl_act,
             )
             pred_pose_enc_list.append(activated_pose)
+            
+            # ── base swap AFTER logging iteration 0. The logged IT0 is
+            # the base model's own estimate (supplies the gauge); the swap is closed
+            # form (no forward pass); the detach freezes the anchor so iterations
+            # 1..3 keep residual-connection semantics (gradients flow only into deltas).
+            if anchor_on and it == 0:
+                vision_it0 = pred_pose_enc.detach()          # the vision read-out, pre-swap
+                pred_pose_enc = self._gauge_align(prior, m, pred_pose_enc)
+                anchor = pred_pose_enc.detach()
+                disparity = m * (vision_it0 - anchor)        # TRUE innovation: vision vs prior
 
         return pred_pose_enc_list
+    
+    def _gauge_align(self, prior, m, pred):        # was @staticmethod
+            num = (pred[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
+            den = (prior[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
+            s = torch.where(den > 1e-4, num / den.clamp(min=1e-6), torch.ones_like(num))
+            self._last_gauge_s = s.detach().float().mean()
+            anchor = torch.cat([s * prior[..., :3], prior[..., 3:]], dim=-1)
+            return m * anchor + (1.0 - m) * pred
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

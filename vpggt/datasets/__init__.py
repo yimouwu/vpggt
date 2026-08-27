@@ -19,6 +19,7 @@ from .unreal4k import Unreal4k
 from .vkitti import Vkitti
 from .waymo import Waymo
 from .wildrgb import Wildrgb
+from vpggt.datasets.embodied import TarTanAirV1, TarTanAirV2, Vkitti2, TumRGBD, C3VD
 
 from vpggt.datasets.utils.transforms import ImgNorm, ColorJitter
 

@@ -183,12 +183,17 @@ def load_model(cfg: Any, device: torch.device) -> Tuple[VPGGT, torch.dtype]:
     """
     logger.info("Initializing VPGGT model...")
     model = VPGGT(enable_camera=cfg.get("enable_camera", True),
-                     enable_point=cfg.get("enable_point", True),
-                     enable_depth=cfg.get("enable_depth", True),
-                     cam_drop_prob=cfg.get("cam_drop_prob", 0.1),
-                     depth_drop_prob=cfg.get("depth_drop_prob", 0.1),
-                     use_prior_init=cfg.get("use_prior_init", False),
-                     use_global_inject=cfg.get("use_global_inject", False))
+                  enable_point=cfg.get("enable_point", True),
+                  enable_depth=cfg.get("enable_depth", True),
+                  cam_drop_prob=cfg.get("cam_drop_prob", 0.1),
+                  depth_drop_prob=cfg.get("depth_drop_prob", 0.1),
+                  use_prior_init=cfg.get("use_prior_init", False),
+                  use_global_inject=cfg.get("use_global_inject", False),
+                  enable_checkpoint=cfg.get("enable_checkpoint", True),
+                  anchor_gate=cfg.get("anchor_gate", 1.0),
+                  gate_trainable=cfg.get("gate_trainable", False),
+                  use_innov_cond=cfg.get("use_innov_cond", False),
+                  use_innov_gate=cfg.get("use_innov_gate", False))
 
     # Print network parameters and their indices
     # logger.info("Network parameters and their indices:")
@@ -275,7 +280,7 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
             })
             logger.info("global-injection groups unfrozen (budget-matched (b) probe).")
     
-    if cfg.get("patch_embed_freeze", False):
+    if cfg.get("patch_embed_freeze", False) or cfg.get("aggregator_freeze", False):
         for param in model.aggregator.patch_embed.parameters():
             param.requires_grad = False
         logger.info("patch_embed parameters are frozen.")
@@ -293,6 +298,19 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
             for param in model.camera_head.parameters():
                 param.requires_grad = False
             logger.info("camera_head parameters are frozen.")
+            if cfg.get("unfreeze_anchor_gate", False):
+                gate_params = []
+                if isinstance(getattr(model.camera_head, "anchor_gate_vec", None), torch.nn.Parameter):
+                    model.camera_head.anchor_gate_vec.requires_grad = True
+                    gate_params.append(model.camera_head.anchor_gate_vec)
+                if hasattr(model.camera_head, "gate_mlp"):
+                    for p in model.camera_head.gate_mlp.parameters():
+                        p.requires_grad = True
+                    gate_params += list(model.camera_head.gate_mlp.parameters())
+                if gate_params:
+                    param_groups.append({"params": gate_params,
+                                         "lr": cfg.get("lr_gate", 1e-3), "name": "anchor_gate"})
+                    logger.info("anchor gate unfrozen (probe-gamma).")
         else:
             param_groups.append({
                 "params": model.camera_head.parameters(),
@@ -329,14 +347,13 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
             })
             logger.info(f"point_head lr set to {cfg.get('lr_point_head', cfg.get('lr'))}")
     
-    param_groups.append({
-        "params": [
-            p for n, p in model.named_parameters()
-            if not any(k in n for k in exclude_keys)
-        ],
-        "lr": cfg.get("lr"),
-        "name": "other"
-    })
+    if (not cfg.get("aggregator_freeze", False)) and cfg.get("lr_global_inject", None) \
+            and hasattr(model.aggregator, "pose_embeddings_global"):
+        inject_params = list(model.aggregator.pose_embeddings_global.parameters()) + \
+                        list(model.aggregator.camera_adapters_global.parameters())
+        param_groups.append({"params": inject_params,
+                             "lr": cfg.get("lr_global_inject"), "name": "global_inject"})
+        exclude_keys += ["pose_embeddings_global", "camera_adapters_global"]
     
     other_params = [
         p for n, p in model.named_parameters()

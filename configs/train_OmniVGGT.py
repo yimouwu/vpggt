@@ -34,8 +34,7 @@ cam_drop_prob = 0.1
 depth_drop_prob = 0.3
 save_each_epoch = False
 
-
-# == VPGGT Ablation Flags ==
+# VPGGT Ablation Flags
 # (a) baseline : use_prior_init=False, use_global_inject=False, aggregator_freeze=False
 # (b) global-inject : use_prior_init=False, use_global_inject=True,  aggregator_freeze=False
 # (c) prior-init    : use_prior_init=True,  use_global_inject=False, aggregator_freeze=True

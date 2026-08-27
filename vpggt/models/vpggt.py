@@ -10,12 +10,20 @@ from vpggt.heads.dpt_head import DPTHead
 class VPGGT(nn.Module, PyTorchModelHubMixin):
     def __init__(self, img_size=518, patch_size=14, embed_dim=1024, cam_drop_prob=0.1, depth_drop_prob=0.1,
                  enable_camera=True, enable_depth=True, enable_point=True,
-                 use_prior_init=False, use_global_inject=False):
+                 use_prior_init=False, use_global_inject=False, enable_checkpoint=True,
+                 anchor_gate=1.0, gate_trainable=False,
+                 use_innov_cond=False, use_innov_gate=False):
         super().__init__()
 
-        self.aggregator = ZeroAggregator(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim, 
-                                         pose_hidden_dim = 9, cam_drop_prob=cam_drop_prob, depth_drop_prob=depth_drop_prob, use_global_inject=use_global_inject)
-        self.camera_head = CameraHead(dim_in=2 * embed_dim, use_prior_init=use_prior_init) if enable_camera else None
+        self.aggregator = ZeroAggregator(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim,
+                                         pose_hidden_dim=9, cam_drop_prob=cam_drop_prob,
+                                         depth_drop_prob=depth_drop_prob,
+                                         use_global_inject=use_global_inject,
+                                         enable_checkpoint=enable_checkpoint)
+        self.camera_head = CameraHead(dim_in=2 * embed_dim, use_prior_init=use_prior_init,
+                                      anchor_gate=anchor_gate, gate_trainable=gate_trainable,
+                                      use_innov_cond=use_innov_cond,
+                                      use_innov_gate=use_innov_gate) if enable_camera else None
         self.point_head = DPTHead(dim_in=2 * embed_dim, output_dim=4, activation="inv_log", conf_activation="expp1") if enable_point else None
         self.depth_head = DPTHead(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1") if enable_depth else None
 
@@ -73,8 +81,8 @@ class VPGGT(nn.Module, PyTorchModelHubMixin):
         intrinsics: torch.Tensor = None,
         depth: torch.Tensor = None,
         mask: torch.Tensor = None,
-        depth_gt_index: list = None,
-        camera_gt_index: list = None,
+        depth_prior_index: list = None,
+        camera_prior_index: list = None,
     ):
         
         # If without batch dimension, add it
@@ -86,8 +94,8 @@ class VPGGT(nn.Module, PyTorchModelHubMixin):
                                                                             intrinsics = intrinsics,
                                                                             depth = depth,
                                                                             mask = mask,
-                                                                            depth_gt_index = depth_gt_index,
-                                                                            camera_gt_index = camera_gt_index)
+                                                                            depth_prior_index = depth_prior_index,
+                                                                            camera_prior_index = camera_prior_index)
         
         B, S, C_in, H, W = images.shape
         predictions = {}

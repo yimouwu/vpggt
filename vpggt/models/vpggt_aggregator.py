@@ -82,9 +82,20 @@ class ZeroAggregator(Aggregator):
             
         self.use_global_inject = use_global_inject
         if use_global_inject:
+            # ══ (b) DENSE ADAPTIVE INJECTION ══
+            # OmniVGGT already supplies the prior before every GLOBAL-attention
+            # layer: once pre-blocks (camera_adapters[0], i.e. before frame layer
+            # 0) and once after each frame block. (b) completes the schedule by
+            # supplying it before every FRAME-attention layer as well, so the
+            # prior is re-supplied before all 48 attention layers.
+            # Only aa_block_num - 1 = 23 groups are needed. The slot before frame
+            # layer 0 is already taken by camera_adapters[0], and the position
+            # AFTER the last global layer is followed by no attention layer at
+            # all; injecting there would be a head-input shortcut, which belongs
+            # to the output-space axis (c), not to this representation-space one.
             self.pose_embeddings_global = nn.ModuleList()
             self.camera_adapters_global = nn.ModuleList()
-            for _ in range(self.aa_block_num):
+            for _ in range(self.aa_block_num - 1):
                 pose_emb_g = nn.Linear(pose_hidden_dim, embed_dim)
                 cam_adapt_g = nn.Linear(embed_dim, embed_dim, bias=True)
                 nn.init.zeros_(cam_adapt_g.weight)
@@ -145,7 +156,7 @@ class ZeroAggregator(Aggregator):
 
         return norm.unsqueeze(-1)
     
-    def select_camera_gt(self, S, cam_drop_prob=0.1, rng=None):
+    def select_camera_prior(self, S, cam_drop_prob=0.1, rng=None):
         rng = rng or np.random.default_rng()
 
         if rng.random() < cam_drop_prob:
@@ -155,12 +166,12 @@ class ZeroAggregator(Aggregator):
         if k == 0:
             return []
 
-        # 按顺序从 0 开始选取 k 个
+        # Select k in sequence starting from 0
         idx = list(range(k))
 
         return idx
     
-    def select_depth_gt(self, S, depth_drop_prob=0.1, rng=None):
+    def select_depth_prior(self, S, depth_drop_prob=0.1, rng=None):
         rng = rng or np.random.default_rng()
 
         if rng.random() < depth_drop_prob:
@@ -200,69 +211,71 @@ class ZeroAggregator(Aggregator):
         camera_token = slice_expand_and_flatten(self.camera_token, B, S)
         register_token = slice_expand_and_flatten(self.register_token, B, S)
 
-        camera_gt_index = self.select_camera_gt(S, self.cam_drop_prob)
-        depth_gt_index  = self.select_depth_gt(S, self.depth_drop_prob)
+        camera_prior_index = self.select_camera_prior(S, self.cam_drop_prob)
+        depth_prior_index  = self.select_depth_prior(S, self.depth_drop_prob)
         
-        if len(camera_gt_index) != 0:
-            camera_gt_length = len(camera_gt_index)
-            camera_idx_tensor = torch.tensor(camera_gt_index, device=depth.device)
+        if len(camera_prior_index) != 0:
+            camera_prior_length = len(camera_prior_index)
+            camera_idx_tensor = torch.tensor(camera_prior_index, device=depth.device)
 
             extrinsics_selected = torch.index_select(extrinsics, dim=1, index=camera_idx_tensor)
             intrinsics_selected = torch.index_select(intrinsics, dim=1, index=camera_idx_tensor)
 
-            extrinsics_gt_normalized = self.normalize_extrinsics(extrinsics_selected)
+            extrinsics_prior_normalized = self.normalize_extrinsics(extrinsics_selected)
             pose_encoding = extri_intri_to_pose_encoding(
-                        extrinsics=extrinsics_gt_normalized,
+                        extrinsics=extrinsics_prior_normalized,
                         intrinsics=intrinsics_selected,
                         image_size_hw=(H, W),
                         pose_encoding_type="absT_quaR_FoV",
             )
-            gt_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_gt_length, C).unsqueeze(1)
+            prior_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
             
             device = depth.device
             camera_full = torch.zeros(K, 1, C, device=device, dtype=camera_token.dtype)
 
             camera_rows = (torch.arange(B, device=device).unsqueeze(1) * S + camera_idx_tensor.unsqueeze(0)).reshape(-1)
-            camera_full[camera_rows] = gt_camera_token.to(dtype=camera_token.dtype)
-            gt_camera_token = camera_full
+            camera_full[camera_rows] = prior_camera_token.to(dtype=camera_token.dtype)
+            prior_camera_token = camera_full
         else:
             pose_encoding = None
-            gt_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
+            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
 
 
-        if len(depth_gt_index) != 0:
-            depth_gt_length = len(depth_gt_index)
-            idx_tensor = torch.tensor(depth_gt_index, device=depth.device)
+        if len(depth_prior_index) != 0:
+            depth_prior_length = len(depth_prior_index)
+            idx_tensor = torch.tensor(depth_prior_index, device=depth.device)
 
             depth_selected = torch.index_select(depth, dim=1, index=idx_tensor)   # [B, gt_len, H, W]
             mask_selected  = torch.index_select(mask,  dim=1, index=idx_tensor)   # [B, gt_len, H, W]
 
-            depth_gt_normalized = self.normalize_depth(depth_selected, mask_selected)
+            depth_prior_normalized = self.normalize_depth(depth_selected, mask_selected)
 
-            depth_gt_normalized = depth_gt_normalized.view(B * depth_gt_length, 1, H, W)
-            mask_selected = mask_selected.view(B * depth_gt_length, 1, H, W)
+            depth_prior_normalized = depth_prior_normalized.view(B * depth_prior_length, 1, H, W)
+            mask_selected = mask_selected.view(B * depth_prior_length, 1, H, W)
 
-            depthmaps = torch.cat([depth_gt_normalized, mask_selected], dim=1)
+            depthmaps = torch.cat([depth_prior_normalized, mask_selected], dim=1)
             depthmaps = self._match_dtype(depthmaps, self.depth_patch_embed.proj.weight)
-            gt_depth_token = self.depth_patch_embed(depthmaps)
+            prior_depth_token = self.depth_patch_embed(depthmaps)
 
             device = depth.device
             depth_full = self.depth_placeholder.expand(K, P, C).clone()
 
             rows = (torch.arange(B, device=device).unsqueeze(1) * S + idx_tensor.unsqueeze(0)).reshape(-1)
-            depth_full[rows] = gt_depth_token.to(dtype=patch_tokens.dtype)  # [B*gt_len, P, C]
-            gt_depth_token = depth_full                                   # [B*S, P, C]
+            depth_full[rows] = prior_depth_token.to(dtype=patch_tokens.dtype)  # [B*gt_len, P, C]
+            prior_depth_token = depth_full                                   # [B*S, P, C]
         else:
-            gt_depth_token = self.depth_placeholder.expand(K, P, C)
+            prior_depth_token = self.depth_placeholder.expand(K, P, C)
 
+        # scatter the normalized prior to per-frame [B,S,9] + mask,
+        # consumed by the camera head. fp32; same gauge as the conditioning path.
         prior_pose_enc_full = torch.zeros(B, S, 9, device=depth.device, dtype=torch.float32)
         prior_mask = torch.zeros(B, S, device=depth.device, dtype=torch.float32)
-        if len(camera_gt_index) != 0:
+        if len(camera_prior_index) != 0:
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
 
-        camera_token = camera_token + self.camera_adapters[0](gt_camera_token)
-        patch_tokens = patch_tokens + gt_depth_token
+        camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
+        patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
 
         pos = None
@@ -288,12 +301,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_gt_index = camera_gt_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_gt_index = camera_gt_index, 
+                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = camera_prior_index, 
                         pose_encoding = pose_encoding
                     )
                 else:
@@ -315,8 +328,8 @@ class ZeroAggregator(Aggregator):
                 intrinsics: torch.Tensor,
                 depth: torch.Tensor,
                 mask: torch.Tensor,
-                depth_gt_index: List[int],
-                camera_gt_index: List[int]) -> Tuple[List[torch.Tensor], int]:
+                depth_prior_index: List[int],
+                camera_prior_index: List[int]) -> Tuple[List[torch.Tensor], int]:
         B, S, C_in, H, W = images.shape
         
         if C_in != 3:
@@ -338,66 +351,68 @@ class ZeroAggregator(Aggregator):
         camera_token = slice_expand_and_flatten(self.camera_token, B, S)
         register_token = slice_expand_and_flatten(self.register_token, B, S)
         
-        if len(camera_gt_index) != 0:
-            camera_gt_length = len(camera_gt_index)
-            camera_idx_tensor = torch.tensor(camera_gt_index, device=depth.device)
+        if len(camera_prior_index) != 0:
+            camera_prior_length = len(camera_prior_index)
+            camera_idx_tensor = torch.tensor(camera_prior_index, device=depth.device)
 
             extrinsics_selected = torch.index_select(extrinsics, dim=1, index=camera_idx_tensor)
             intrinsics_selected = torch.index_select(intrinsics, dim=1, index=camera_idx_tensor)
 
-            extrinsics_gt_normalized = self.normalize_extrinsics(extrinsics_selected)
+            extrinsics_prior_normalized = self.normalize_extrinsics(extrinsics_selected)
             pose_encoding = extri_intri_to_pose_encoding(
-                        extrinsics=extrinsics_gt_normalized,
+                        extrinsics=extrinsics_prior_normalized,
                         intrinsics=intrinsics_selected,
                         image_size_hw=(H, W),
                         pose_encoding_type="absT_quaR_FoV",
             )
-            gt_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_gt_length, C).unsqueeze(1)
+            prior_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
             
             device = depth.device
             camera_full = torch.zeros(K, 1, C, device=device, dtype=camera_token.dtype)
 
             camera_rows = (torch.arange(B, device=device).unsqueeze(1) * S + camera_idx_tensor.unsqueeze(0)).reshape(-1)
-            camera_full[camera_rows] = gt_camera_token.to(dtype=camera_token.dtype)
-            gt_camera_token = camera_full
+            camera_full[camera_rows] = prior_camera_token.to(dtype=camera_token.dtype)
+            prior_camera_token = camera_full
         else:
             pose_encoding = None
-            gt_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
+            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
 
 
-        if len(depth_gt_index) != 0:
-            depth_gt_length = len(depth_gt_index)
-            idx_tensor = torch.tensor(depth_gt_index, device=depth.device)
+        if len(depth_prior_index) != 0:
+            depth_prior_length = len(depth_prior_index)
+            idx_tensor = torch.tensor(depth_prior_index, device=depth.device)
 
             depth_selected = torch.index_select(depth, dim=1, index=idx_tensor)
             mask_selected = torch.index_select(mask, dim=1, index=idx_tensor)
             
-            depth_gt_normalized = self.normalize_depth(depth_selected, mask_selected)
+            depth_prior_normalized = self.normalize_depth(depth_selected, mask_selected)
             
-            depth_gt_normalized = depth_gt_normalized.view(B * depth_gt_length, 1, H, W)
-            mask_selected = mask_selected.view(B * depth_gt_length, 1, H, W)
+            depth_prior_normalized = depth_prior_normalized.view(B * depth_prior_length, 1, H, W)
+            mask_selected = mask_selected.view(B * depth_prior_length, 1, H, W)
             
-            depthmaps = torch.cat([depth_gt_normalized, mask_selected], dim=1)
+            depthmaps = torch.cat([depth_prior_normalized, mask_selected], dim=1)
             depthmaps = self._match_dtype(depthmaps, self.depth_patch_embed.proj.weight)
-            gt_depth_token = self.depth_patch_embed(depthmaps)
+            prior_depth_token = self.depth_patch_embed(depthmaps)
             
             device = depth.device
             depth_full  = self.depth_placeholder.expand(K, P, C).clone()
 
             rows = (torch.arange(B, device=device).unsqueeze(1) * S + idx_tensor.unsqueeze(0)).reshape(-1)
-            depth_full[rows]  = gt_depth_token.to(dtype = patch_tokens.dtype)     
-            gt_depth_token  = depth_full                       
+            depth_full[rows]  = prior_depth_token.to(dtype = patch_tokens.dtype)     
+            prior_depth_token  = depth_full                       
         else:
-            gt_depth_token = self.depth_placeholder.expand(K, P, C)
+            prior_depth_token = self.depth_placeholder.expand(K, P, C)
 
+        # scatter the normalized prior to per-frame [B,S,9] + mask,
+        # consumed by the camera head. fp32; same gauge as the conditioning path.
         prior_pose_enc_full = torch.zeros(B, S, 9, device=depth.device, dtype=torch.float32)
         prior_mask = torch.zeros(B, S, device=depth.device, dtype=torch.float32)
-        if len(camera_gt_index) != 0:
+        if len(camera_prior_index) != 0:
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
 
-        camera_token = camera_token + self.camera_adapters[0](gt_camera_token)
-        patch_tokens = patch_tokens + gt_depth_token
+        camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
+        patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
 
         pos = None
@@ -423,12 +438,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_gt_index = camera_gt_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_gt_index = camera_gt_index,
+                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = camera_prior_index,
                         pose_encoding = pose_encoding
                     )
                 else:
@@ -444,7 +459,7 @@ class ZeroAggregator(Aggregator):
         del global_intermediates
         return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
 
-    def _process_frame_attention(self, tokens, B, S, P, C, frame_idx, pos=None, index=None, camera_gt_index=None,
+    def _process_frame_attention(self, tokens, B, S, P, C, frame_idx, pos=None, index=None, camera_prior_index=None,
                          pose_encoding=None, register_shape = None, P_old = None):
         """
         Process frame attention blocks. We keep tokens in shape (B*S, P, C).
@@ -460,13 +475,13 @@ class ZeroAggregator(Aggregator):
 
         K, _, _ = tokens.shape
         register_token = torch.zeros(register_shape, device=tokens.device, dtype=tokens.dtype).expand(B * S, -1, -1)
-        if len(camera_gt_index) != 0:
-            camera_gt_length = len(camera_gt_index)
-            camera_idx_tensor = torch.tensor(camera_gt_index, device=tokens.device)
-            gt_camera_token = self.pose_embeddings[index](pose_encoding).view(B * camera_gt_length, C).unsqueeze(1)
-            camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=gt_camera_token.dtype)
+        if len(camera_prior_index) != 0:
+            camera_prior_length = len(camera_prior_index)
+            camera_idx_tensor = torch.tensor(camera_prior_index, device=tokens.device)
+            prior_camera_token = self.pose_embeddings[index](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
+            camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=prior_camera_token.dtype)
             camera_rows = (torch.arange(B, device=tokens.device).unsqueeze(1) * S + camera_idx_tensor.unsqueeze(0)).reshape(-1)
-            camera_full[camera_rows] = gt_camera_token.to(dtype=camera_full.dtype)
+            camera_full[camera_rows] = prior_camera_token.to(dtype=camera_full.dtype)
         else:
             camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=tokens.dtype)
 
@@ -494,7 +509,7 @@ class ZeroAggregator(Aggregator):
         return tokens, frame_idx, intermediates
     
     def _process_global_attention(self, tokens, B, S, P, C, global_idx, pos=None,
-                                  index=None, camera_gt_index=None, pose_encoding=None):
+                                  index=None, camera_prior_index=None, pose_encoding=None):
         """
         Process global attention blocks. We keep tokens in shape (B, S*P, C).
 
@@ -512,16 +527,18 @@ class ZeroAggregator(Aggregator):
 
         intermediates = []
 
-        # build the camera-slot injection once per block group
-        if self.use_global_inject and index is not None:
+        # build the camera-slot injection once per block group.
+        # index == aa_block_num - 1 is the LAST global block: its output leaves
+        # the backbone, so injecting after it would be an output-side shortcut.
+        if self.use_global_inject and index is not None and index < self.aa_block_num - 1:
             K = B * S
-            if len(camera_gt_index) != 0:
-                camera_gt_length = len(camera_gt_index)
-                camera_idx_tensor = torch.tensor(camera_gt_index, device=tokens.device)
-                gt_camera_token = self.pose_embeddings_global[index](pose_encoding).view(B * camera_gt_length, C).unsqueeze(1)
-                camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=gt_camera_token.dtype)
+            if len(camera_prior_index) != 0:
+                camera_prior_length = len(camera_prior_index)
+                camera_idx_tensor = torch.tensor(camera_prior_index, device=tokens.device)
+                prior_camera_token = self.pose_embeddings_global[index](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
+                camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=prior_camera_token.dtype)
                 camera_rows = (torch.arange(B, device=tokens.device).unsqueeze(1) * S + camera_idx_tensor.unsqueeze(0)).reshape(-1)
-                camera_full[camera_rows] = gt_camera_token.to(dtype=camera_full.dtype)
+                camera_full[camera_rows] = prior_camera_token.to(dtype=camera_full.dtype)
             else:
                 camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=tokens.dtype)
             camera_injection = self.camera_adapters_global[index](camera_full)   # [B*S, 1, C], zero-init: safe
@@ -541,9 +558,9 @@ class ZeroAggregator(Aggregator):
             else:
                 tokens = blk(tokens, pos=pos, )
 
-            # inject AFTER the block, BEFORE recording the
-            # intermediate — mirroring the frame-side order, so the global
-            # half of output_list (read by the heads) carries the injection.
+            # inject AFTER the global block and BEFORE the next frame block,
+            # which is the same point in the graph, mirroring the frame-side
+            # order so the global half of output_list carries the injection.
             if camera_injection is not None:
                 t = tokens.view(B, S, P, C).view(B * S, P, C)
                 t = torch.cat([t[:, :1] + camera_injection.to(dtype=t.dtype), t[:, 1:]], dim=1)

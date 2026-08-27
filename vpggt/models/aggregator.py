@@ -4,6 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 import logging
 import torch
 import torch.nn as nn
@@ -189,7 +190,13 @@ class Aggregator(nn.Module):
             #     self.patch_embed.mask_token.requires_grad_(False)
             
             if patch_embed == "dinov2_vitl14_reg":
-                dinov2_pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitl14_reg')
+                # dinov2_pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitl14_reg')
+                # self.patch_embed.load_state_dict(dinov2_pretrained.state_dict(), strict=False)
+                local = os.path.join(torch.hub.get_dir(), 'facebookresearch_dinov2_main')
+                if os.path.isdir(local):
+                    dinov2_pretrained = torch.hub.load(local, 'dinov2_vitl14_reg', source='local')
+                else:
+                    dinov2_pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitl14_reg')
                 self.patch_embed.load_state_dict(dinov2_pretrained.state_dict(), strict=False)
             elif patch_embed == "dinov2_vitb14_reg":
                 dinov2_pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14_reg')

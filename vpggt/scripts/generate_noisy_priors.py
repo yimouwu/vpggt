@@ -2,37 +2,45 @@
 
 For every sequence: load the TIME-ORDERED GT c2w list from the dataset
 annotation cache, generate n_versions corrupted trajectories per assigned
-sensor profile (versions 1..n-1 for training, version n held out for eval),
+sensor profile (versions 1..n-1 for training, version n held out/archived),
 save next to the annotations as noisy_extrinsics_v{k}.joblib with layout
 identical to extrinsics.joblib (list of 4x4 c2w, same indexing).
-
-Dataset list is intentionally minimal until the data recipe is frozen.
 """
 import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(
+                   os.path.dirname(
+                   os.path.dirname(os.path.abspath(__file__)))))
+
 import joblib
 import numpy as np
 from pathlib import Path
 
 from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
 
-# (annotation_dir, profile, fps) — extend as datasets are preprocessed.
-# Binding rationale: platform realism (TartanAir=drone, VKITTI2/Waymo=car,
-# Co3D/ScanNet-like=iid "solved-per-frame" pose sources).
+# (annotation_dir, profile, fps) — platform-matched bindings:
+# TartanAir v1 = drone pure-inertial (uav_imu, calibrated to TartanAir-V2
+# measurement-level strap-down); VKITTI2 = wheel odometry + gyro; TUM = handheld
+# consumer inertial; C3VD = EM tracker (i.i.d.). TartanAir-V2 gets NO offline
+# files: it is eval-only and its prior comes from --prior imu (measurement-level).
 DATASETS = [
-    # ("/mnt/disk3.8-4/annotations/tartanair_annotations", "uav_imu",  10.0),
-    # ("/mnt/disk3.8-4/annotations/vkitti2_annotations",   "av_wheel", 10.0),
-    # ("/mnt/disk3.8-4/annotations/co3d_annotations",      "em_iid",   30.0),
+    ("datasets/annotations/tartanair_v1",  "inertial_consumer", 10.0),   
+    ("datasets/annotations/vkitti2_train", "odometric_wheel",   10.0),   
+    ("datasets/annotations/tum_train",     "inertial_handheld", 30.0),   
+    ("datasets/annotations/c3vd_train",    "em_tracker",        30.0),   #30.0
 ]
 
 
 def process(annotation_dir: str, profile_key: str, fps: float,
             n_versions: int, seed_base: int, overwrite: bool):
     annotation_dir = Path(annotation_dir)
-    extr = joblib.load(annotation_dir / "extrinsics.joblib")     # list of 4x4 c2w, dataset-global index
-    # NOTE: per-sequence boundaries must come from the dataset's sequence
-    # bookkeeping (full_idxs segments). Corruption MUST restart at every
-    # sequence start (frame 0 anchored). Sketch: seq_ranges.joblib TBD.
-    seq_ranges = joblib.load(annotation_dir / "seq_ranges.joblib")  # [(start,end), ...]
+    if not (annotation_dir / "extrinsics.joblib").exists():                 # ══ NEW: graceful skip ══
+        print(f"[missing cache] {annotation_dir} — run the dataset --build first")
+        return
+    extr = joblib.load(annotation_dir / "extrinsics.joblib")
+    seq_ranges = joblib.load(annotation_dir / "seq_ranges.joblib")
     profile = SENSOR_PROFILES[profile_key]
     for v in range(1, n_versions + 1):
         out_file = annotation_dir / f"noisy_extrinsics_v{v}.joblib"
@@ -48,12 +56,12 @@ def process(annotation_dir: str, profile_key: str, fps: float,
             for i in range(s, e):
                 noisy[i] = traj_noisy[i - s].astype(np.float32)
         joblib.dump(noisy, out_file)
-        print(f"[gen] {out_file} (profile={profile_key})")
+        print(f"[gen] {out_file} (profile={profile_key}, {len(seq_ranges)} seqs)")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--n_versions", type=int, default=5)   # v1-4 train, v5 held-out eval
+    p.add_argument("--n_versions", type=int, default=5)   # v1-4 train, v5 archived
     p.add_argument("--seed_base", type=int, default=42)
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args()
