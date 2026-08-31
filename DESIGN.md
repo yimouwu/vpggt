@@ -1,6 +1,16 @@
 # VPGGT 机制研究内部文档（v2 语义定稿）
 状态法则：一切结论以 eval 为准。Last updated: 2026-08-21.
 
+######
+问题：具身场景下纯视觉不够，系统自带 pose-prior（IMU/轮速/EM tracker，各有误差定律）。现有注入范式（OmniVGGT 的逐层 token 条件化）存在 prior dilution——我们用零训练协议测得：GT 先验进 head 时 IT0 只剩 46.6@2/84.0@5，与先验保真度几乎无关（信道容量上限）；真实 IMU 先验下 final 73.3 低于先验 78.7；域内迭代把 79.9 的视觉解主动拖向 61.2 的噪声先验（继承噪声）。
+
+机制主张（PRC v2）：IT0 逐位照跑（只供尺度计 s）→ 闭式换底为 gauge 对齐的先验（锚，detach，零参数）→ IT1-3 按预训练合同精化。不变量：无先验时逐位=OmniVGGT；γ=0 时逐位=prior 行（自检）。
+
+已定事实链：E0（dilution 解剖）→ E3（γ-sweep：A1 零训练在 GT 行胜 A0 95.25 vs 92.46；静态 γ 在 imu 行全输给复制锚点）→ 补测（2×2 补全、插值定律：冻结 δ 把任何起点往 token 信念插值，γ 是插值系数，静态信任结构性无解）→ 本轮四探针（§2）。
+
+纪律：探针即闸门，进全训的机制必须打赢免费的 A1；all eval on held-out V2；V2-none 迁移列 54.4±1 是红线。
+######
+
 ## 0. 一句话
 **Prior Residual Connection (v2)**: "Iteration 0 runs bitwise as the base model and
 supplies one scalar — the translation gauge; the anchor replaces its output in
@@ -70,3 +80,13 @@ ADR-55 config 清理：删 e0c_probe/smoke_probe/probe_prior_residual_connection
 train_full_v1；train.py 保留为目标数据配比参考。
 ADR-56 全训三门槛：E0/E3 已读 + TUM 封版 + >=1 通用域。
 ADR-57 gate 探针 weight_decay=0（decay 拉向 0 而门的中性点=1，会偏置测量）。
+ADR-58 探针全部单卡执行（Blackwell NCCL P2P 缺陷绕开）；吞吐实测 gate 1.1h / anchor-v2 2.4h。
+ADR-59 探针判决：A4 淘汰（OOD gt 92.46->74.44）；A3=测量入表不入配方（门值=噪声谱镜像，
+       t 放大 1.2-1.5、rp/FoV 锁 0、qy 存活=IMU 不可观测 yaw）；A3+ 判定"未学到输入依赖"
+       （与 P1 逐位同行为），根因=innovation 在 IT1 恒零、vision-anchor 分歧被换底丢弃。
+ADR-60 A3++：disparity = m*(vision_it0 - anchor) 作为门的常驻输入（gate_mlp 27->32->9），
+       zero-init 不变量保持；判据=GT 行与 imu 行首次同时站住。
+ADR-61 anchor-v2 = 全训配方骨架（head-only）；IT1 截断 = 部署旋钮（imu 行 +3.0 免费）；
+       IT0 容量重分配（~68, condition-insensitive）+ gauge-s 稳定（0.386）记录在案。
+ADR-62 train_full v3：use_global_inject=False；训练先验加 GT 混合档（比例待 dataset 确认）；
+       4 域封版、V2 严格 held-out（SEALED 维持）。

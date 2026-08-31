@@ -5,7 +5,7 @@
 #    Question: does a content-aware, per-sample trust factor on the frozen
 #    deltas beat identity mixing? (DHC / AttnRes axis; Kimi ablation says
 #    only the input-dependent version should win.) ══
-output_dir = "outputs"; exp_name = "probe-gate-innov"; logging_dir = "logs"
+output_dir = "outputs"; exp_name = "probe-a3pp"; logging_dir = "logs"
 wandb = False; tensorboard = True; report_to = "tensorboard"
 num_save_log = 10; num_save_visual = 500000; checkpointing_steps = 2000
 

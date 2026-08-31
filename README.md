@@ -12,7 +12,8 @@
 
 ---
 
-[Yimou Wu](https://yimouwu.com), [Jiaxin Guo](https://xxx), [Yun-hui Liu†](https://xxx), [Zheng Li†](https://xxx)
+[Yimou Wu](https://yimouwu.com), [Jiaxin Guo](https://wrld.github.io), [Yun-hui Liu†](https://www4.mae.cuhk.edu.hk/peoples/liu-yun-hui/), [Zheng Li†](https://www.surgery.cuhk.edu.hk/profile.asp?alias=lizheng)
+
 † Corresponding Author
 
 </div>

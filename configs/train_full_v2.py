@@ -17,7 +17,7 @@ model_load_strict = False; model_requires_grad = True
 enable_camera = True; enable_point = False; enable_depth = True   # depth head on: protects the depth column
 
 use_prior_init = True
-use_global_inject = True
+use_global_inject = False
 aggregator_freeze = False; patch_embed_freeze = True
 camera_head_freeze = False
 anchor_gate = 1.0; gate_trainable = False
