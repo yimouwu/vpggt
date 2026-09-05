@@ -18,6 +18,7 @@ from vpggt.utils.configs import parse_configs
 from vpggt.datasets.utils.misc import merge_dicts
 from vpggt.utils.misc import select_first_batch
 from vpggt.utils.normalization import normalize_camera_extrinsics_and_points_batch
+from vpggt.utils.geometry import closed_form_inverse_se3
 from visual_util import (
     predictions_to_glb,
     get_world_points_from_depth,
@@ -74,6 +75,23 @@ if __name__ == '__main__':
     
     # Load model
     model, weight_dtype = load_model(cfg, accelerator.device)
+    
+    if accelerator.is_main_process:
+        import json, subprocess, time
+        try:
+            git = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+        except Exception:
+            git = "nogit"
+        meta = {"exp_name": cfg.get("exp_name"), "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "git": git,
+                "flags": {k: cfg.get(k, None) for k in ("use_prior_init", "inject_camera_prior", "use_global_inject",
+                          "camera_iterations", "enable_scale", "aggregator_freeze", "camera_head_freeze",
+                          "enable_depth", "enable_point")},
+                "hparams": {k: cfg.get(k, None) for k in ("model_path", "num_train_epochs", "train_batch_images",
+                            "gradient_accumulation_steps", "lr", "lr_camera_head", "warmup_steps", "cam_drop_prob",
+                            "depth_drop_prob", "seed", "mixed_precision")},
+                "train_dataset": cfg.get("train_dataset", ""), "world_size": accelerator.num_processes}
+        with open(os.path.join(save_dir, "vpggt_meta.json"), "w") as f:
+            json.dump(meta, f, indent=2, default=str)
 
     # ======================================================
     # 2. Dataset and DataLoader
@@ -231,6 +249,17 @@ if __name__ == '__main__':
                 point_masks=batch['valid_mask'],
             )
             
+            # begin: metric-gauge target for the scale readout, computed from GT BEFORE the overwrite:
+            # alpha* = ||first-frame-relative metric translation|| / ||normalized translation||  (metres per gauge unit)
+            if cfg.get("enable_scale", False):
+                E = batch['extrinsic']                                                         # metric w2c [B,S,3,4] (GT)
+                Eh = torch.cat([E, E.new_zeros(E.shape[0], E.shape[1], 1, 4)], dim=2)
+                Eh[:, :, 3, 3] = 1.0
+                E0_inv = closed_form_inverse_se3(Eh[:, 0])                                     # [B,4,4]
+                t_rel = torch.matmul(Eh, E0_inv.unsqueeze(1))[:, 1:, :3, 3].norm(dim=-1)      # [B,S-1]
+                t_new = new_extrinsics[:, 1:, :3, 3].norm(dim=-1)
+                batch['scale_log'] = torch.log(t_rel.sum(1).clamp(min=1e-6) / t_new.sum(1).clamp(min=1e-6))
+            
             # Store original inputs for model
             input_extrinsics = batch.get('extrinsic_prior', batch['extrinsic']).clone() # input_extrinsics = batch['extrinsic'].clone()
             input_depths = batch['depth'].clone()
@@ -261,8 +290,8 @@ if __name__ == '__main__':
                     else:
                         loss_details[key] = value
             
-            # accelerator.backward(loss_dict['objective'])
-            # progress_bar.set_postfix(**loss_details)
+            accelerator.backward(loss_dict['objective'])
+            progress_bar.set_postfix(**loss_details)
             objective = loss_dict['objective']
             # ── probe guard: ~18% of batches sample an EMPTY camera-prior set;
             # then the tiny trainable groups (anchor_gate / gate_mlp / injection

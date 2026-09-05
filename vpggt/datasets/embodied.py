@@ -1,7 +1,8 @@
 # --------------------------------------------------------
 # Unified dataloader for the CUT3R-preprocessed embodied suite
 # (TartanAir v1/v2, VKITTI2, TUM RGB-D, C3VD). One on-disk contract,
-# one base class, thin per-platform subclasses + per-dataset runners.
+# one base class; per-platform subclasses live in their own files          # [v3.1~] was: thin per-platform subclasses + per-dataset runners.
+# (tartanair_v1.py, tartanair_v2.py, vkitti2.py, tum_rgbd.py, c3vd.py).     # [v3.1+]
 # --------------------------------------------------------
 import os.path as osp
 import cv2, os
@@ -41,6 +42,12 @@ class EmbodiedScenes(BaseStereoViewDataset):
     the prior is clean GT w.p. prior_clean_prob, else one noisy version
     uniformly; a single version serves the whole multi-view item. Missing
     noisy files fall back to clean GT, so probes run before generation.
+
+    [v3.1] Prior-source invariant (by construction, see _get_views): ONE source per
+    item/window -- either clean GT on every frame or ONE noisy version on every
+    frame. GT and noisy poses are never mixed inside a window; the model-side
+    prior dropout (ZeroAggregator.select_camera_prior: 10% whole-window drop +
+    prefix truncation) is applied independently on top of this choice.
     """
     DATASET_LABEL = 'embodied'
     DEPTH_PNG_SCALE = 100.0        # VKITTI2 stores uint16 centimeters
@@ -144,7 +151,7 @@ class EmbodiedScenes(BaseStereoViewDataset):
     @staticmethod
     def _find_scenes(root, include, exclude):
         out = []
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):   # [v3.1~] was: os.walk(root)  (split dirs are symlinks)
             if any(f.endswith('_cam.npz') for f in filenames):
                 keep = (not include or any(s in dirpath for s in include)) \
                        and not any(s in dirpath for s in exclude)
@@ -184,6 +191,7 @@ class EmbodiedScenes(BaseStereoViewDataset):
             full_idx = [self.full_idxs[index]]
 
         camera_pose_list = [self.all_extrinsic[i] for i in full_idx]
+        # one prior SOURCE per item: clean GT (p = prior_clean_prob) or ONE noisy version for all frames   # [v3.1+] comment
         if self.noisy_extrinsics and rng.random() >= self.prior_clean_prob:
             vers = sorted(self.noisy_extrinsics.keys())
             v = vers[int(rng.integers(0, len(vers)))]
@@ -279,24 +287,8 @@ class EmbodiedScenes(BaseStereoViewDataset):
         return result
 
 
-class TarTanAirV1(EmbodiedScenes):
-    DATASET_LABEL = 'tartanair'
-    SKY_THRESH = 1000.0
-
-class TarTanAirV2(EmbodiedScenes):
-    DATASET_LABEL = 'tartanair_v2'
-    SKY_THRESH = 1000.0
-
-class Vkitti2(EmbodiedScenes):
-    DATASET_LABEL = 'vkitti2'
-    SKY_THRESH = 650.0
-
-class TumRGBD(EmbodiedScenes):
-    DATASET_LABEL = 'tum'
-
-class C3VD(EmbodiedScenes):
-    DATASET_LABEL = 'c3vd'
-    FRAME_STRIDE = 1
+# [v3.1] subclasses moved to per-dataset modules (OmniVGGT convention):
+#   tartanair_v1.py, tartanair_v2.py, vkitti2.py, tum_rgbd.py, c3vd.py
 
 
 # ---------------- per-dataset runner helpers (README-style first run) ------
@@ -325,8 +317,10 @@ def build_cache_or_viz(cls, dataset_location, annotation_dir, z_far,
     ap.add_argument('--viz', type=int, default=None, help='item index to visualize')
     ap.add_argument('--views', type=int, default=8)
     ap.add_argument('--quick', action='store_true')
+    ap.add_argument('--root', default=dataset_location, help='dataset location (default: module constant)')   # [v3.1+]
+    ap.add_argument('--ann', default=annotation_dir, help='annotation cache dir (default: module constant)')   # [v3.1+]
     a = ap.parse_args()
-    common = dict(dataset_location=dataset_location, annotation_dir=annotation_dir,
+    common = dict(dataset_location=a.root, annotation_dir=a.ann,                                          # [v3.1~] was: dataset_location=dataset_location, annotation_dir=annotation_dir,
                   z_far=z_far, include=include, exclude=exclude,
                   resolution=(518, 378), aug_crop=16, seed=985, top_k=64)
     if a.build:

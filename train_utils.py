@@ -141,6 +141,7 @@ def setup_wandb(cfg: Any, save_dir: str) -> None:
         
         wandb.init(
             project="VPGGT",
+            entity="vpggt",
             name=cfg.get("exp_name"),
             config=cfg.to_dict(),
             dir=wandb_dir,

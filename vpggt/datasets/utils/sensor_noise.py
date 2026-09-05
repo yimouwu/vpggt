@@ -23,6 +23,12 @@ time or distance) + per-frame WHITE noise (the sqrt-t component). On top of
 that a per-sequence GRADE multiplier is drawn log-uniformly, modelling the fact
 that different deployments carry different device classes; this is what gives
 the network a continuum of prior qualities instead of a single operating point.
+
+[v3.1] Rotation axes. Poses are OpenCV camera-to-world (x right, y down, z = optical
+axis). The unbounded heading drift must act about the GRAVITY axis and the bounded
+white noise about the two horizontal axes. The world up-axis is estimated from the
+trajectory (mean camera -y); when the rig is not level (endoscopy) the estimate is
+rejected and the legacy optical-axis parameterization is used and reported.
 """
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -103,11 +109,41 @@ def draw_grade(profile: dict, rng: np.random.Generator) -> dict:
     return out
 
 
+# ═══ gravity-referenced rotation noise ═══
+def estimate_up_axis(c2w: np.ndarray):
+    """World up-axis from the trajectory: OpenCV camera y (down) anti-aligns with gravity
+    for roughly level rigs. Returns None when the cameras are not level on average
+    (|mean| < 0.5, e.g. endoscopy) -> caller falls back to the legacy axes."""
+    up = -c2w[:, :3, 1].mean(0)
+    n = np.linalg.norm(up)
+    return up / n if n > 0.5 else None
+
+
+def _rot_noise(c2w_prev: np.ndarray, d_yaw: float, d_pitch: float, d_roll: float, up_world):
+    """Rotation perturbation expressed in the PREVIOUS camera frame (it left-multiplies T_rel).
+    Heading (unbounded drift) about the gravity axis; pitch/roll (bounded white) about the
+    two horizontal axes. Legacy (up_world None): 'ZYX' Euler about the camera axes, i.e.
+    the heading term acts about the optical axis."""
+    if up_world is None:
+        return Rotation.from_euler("ZYX", [d_yaw, d_pitch, d_roll]).as_matrix()
+    up = c2w_prev[:3, :3].T @ up_world
+    up = up / np.linalg.norm(up)
+    e1 = np.cross(up, np.array([1.0, 0.0, 0.0]))
+    if np.linalg.norm(e1) < 1e-3:
+        e1 = np.cross(up, np.array([0.0, 1.0, 0.0]))
+    e1 = e1 / np.linalg.norm(e1)
+    e2 = np.cross(up, e1)
+    return (Rotation.from_rotvec(d_yaw * up) * Rotation.from_rotvec(d_pitch * e1)
+            * Rotation.from_rotvec(d_roll * e2)).as_matrix()
+# ═══ [v3.1] end ═══
+
+
 def corrupt_trajectory(c2w: np.ndarray, profile: dict,
                        timestamps: np.ndarray = None,
                        default_dt: float = 1.0 / 30.0,
                        rng: np.random.Generator = None,
-                       sample_grade: bool = True) -> np.ndarray:
+                       sample_grade: bool = True,
+                       up_world: np.ndarray = None) -> np.ndarray:                 # [v3.1+] up_world
     """Corrupt a time-ordered trajectory. c2w: [N,4,4] float64, TIME-ORDERED."""
     rng = rng or np.random.default_rng()
     if sample_grade:
@@ -117,7 +153,8 @@ def corrupt_trajectory(c2w: np.ndarray, profile: dict,
         return _corrupt_iid(c2w, profile, rng)
     if mode in ("drift_time", "drift_distance"):
         return _corrupt_drift(c2w, profile, timestamps, default_dt, rng,
-                              distance_scaled=(mode == "drift_distance"))
+                              distance_scaled=(mode == "drift_distance"),
+                              up_world=up_world)                                    # [v3.1+]
     raise ValueError(f"unknown mode {mode}")
 
 
@@ -131,10 +168,12 @@ def _corrupt_iid(c2w, profile, rng):
     return out
 
 
-def _corrupt_drift(c2w, profile, timestamps, default_dt, rng, distance_scaled):
+def _corrupt_drift(c2w, profile, timestamps, default_dt, rng, distance_scaled, up_world=None):   # [v3.1~] +up_world
     N = len(c2w)
     out = np.empty_like(c2w)
     out[0] = c2w[0]                                # dead reckoning starts exact
+    if up_world is None:                                                            # [v3.1+]
+        up_world = estimate_up_axis(c2w)                                            # [v3.1+]
     # per-sequence constant biases: the ∝t / ∝distance components
     yaw_rate_bias = rng.normal(0.0, profile["yaw_bias_std"])            # rad/s
     vel_bias = rng.normal(0.0, profile.get("vel_bias_std", 0.0), size=3)  # m/s (uav)
@@ -151,7 +190,7 @@ def _corrupt_drift(c2w, profile, timestamps, default_dt, rng, distance_scaled):
         d_yaw = yaw_rate_bias * dt_sec + rng.normal(0.0, profile["yaw_white_std"] * w_scale)   
         d_pitch = rng.normal(0.0, profile["rp_white_std"] * w_scale)                           
         d_roll = rng.normal(0.0, profile["rp_white_std"] * w_scale)                            
-        dR = Rotation.from_euler("ZYX", [d_yaw, d_pitch, d_roll]).as_matrix()
+        dR = _rot_noise(c2w[k - 1], d_yaw, d_pitch, d_roll, up_world)   # [v3.1~] was: dR = Rotation.from_euler("ZYX", [d_yaw, d_pitch, d_roll]).as_matrix()
 
         # translation
         if distance_scaled:

@@ -26,12 +26,11 @@ from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajector
 # consumer inertial; C3VD = EM tracker (i.i.d.). TartanAir-V2 gets NO offline
 # files: it is eval-only and its prior comes from --prior imu (measurement-level).
 DATASETS = [
-    ("datasets/annotations/tartanair_v1",  "inertial_consumer", 10.0),   
-    ("datasets/annotations/vkitti2_train", "odometric_wheel",   10.0),   
-    ("datasets/annotations/tum_train",     "inertial_handheld", 30.0),   
-    ("datasets/annotations/c3vd_train",    "em_tracker",        30.0),   #30.0
+    ("datasets/annotations/tartanair_v1_train", "inertial_consumer", 10.0),
+    ("datasets/annotations/vkitti2_train",      "odometric_wheel",   10.0),
+    ("datasets/annotations/tum_train",          "inertial_handheld", 30.0),
+    ("datasets/annotations/c3vd_train",         "em_tracker",        30.0),
 ]
-
 
 def process(annotation_dir: str, profile_key: str, fps: float,
             n_versions: int, seed_base: int, overwrite: bool):

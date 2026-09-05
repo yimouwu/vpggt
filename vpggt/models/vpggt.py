@@ -5,6 +5,7 @@ from huggingface_hub import PyTorchModelHubMixin  # used for model hub
 from vpggt.models.vpggt_aggregator import ZeroAggregator
 from vpggt.heads.camera_head import CameraHead
 from vpggt.heads.dpt_head import DPTHead
+from vpggt.heads.scale_head import ScaleHead
 
 
 class VPGGT(nn.Module, PyTorchModelHubMixin):

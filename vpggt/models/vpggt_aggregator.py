@@ -274,6 +274,10 @@ class ZeroAggregator(Aggregator):
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
 
+
+        inj_index = camera_prior_index if self.inject_camera_prior else []
+        if not self.inject_camera_prior:
+            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
         camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
@@ -301,12 +305,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = inj_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = camera_prior_index, 
+                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = inj_index, 
                         pose_encoding = pose_encoding
                     )
                 else:
@@ -410,7 +414,14 @@ class ZeroAggregator(Aggregator):
         if len(camera_prior_index) != 0:
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
+            
+        if len(camera_prior_index) != 0 and 0 not in camera_prior_index:
+            raise ValueError("camera_prior_index must contain frame 0 when any prior is given "
+                             "(prior is normalized w.r.t. its first frame; the head's reference is frame 0)")
 
+        inj_index = camera_prior_index if self.inject_camera_prior else []
+        if not self.inject_camera_prior:
+            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
         camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
@@ -438,12 +449,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = inj_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = camera_prior_index,
+                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = inj_index,
                         pose_encoding = pose_encoding
                     )
                 else:

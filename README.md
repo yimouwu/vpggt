@@ -1,200 +1,132 @@
 <div align="center">
-<!-- Logo placeholder: replace assets/vpggt_logo.png once available -->
-<!-- <img src="assets/vpggt.png" alt="VPGGT Logo" width="120"/> -->
-
 <h1>Deep Prior Learning for Embodied Scene Reconstruction and Tracking</h1>
-
-<!-- Paper/arXiv links: fill in once submitted -->
-<a href="#"><img src="https://img.shields.io/badge/Paper-VPGGT-red" alt="Paper PDF"></a>
-<a href="#"><img src="https://img.shields.io/badge/arXiv-coming_soon-b31b1b" alt="arXiv"></a>
-<a href="#"><img src="https://img.shields.io/badge/Project_Page-green" alt="Project Page"></a>
-<a href="#"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging_Face-VPGGT-yellow" alt="Hugging Face"></a>
-
----
+<a href="#"><img src="https://img.shields.io/badge/Paper-VPGGT-red"></a>
+<a href="#"><img src="https://img.shields.io/badge/arXiv-coming_soon-b31b1b"></a>
+<a href="#"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging_Face-VPGGT-yellow"></a>
 
 [Yimou Wu](https://yimouwu.com), [Jiaxin Guo](https://wrld.github.io), [Yun-hui Liu†](https://www4.mae.cuhk.edu.hk/peoples/liu-yun-hui/), [Zheng Li†](https://www.surgery.cuhk.edu.hk/profile.asp?alias=lizheng)
 
 † Corresponding Author
-
 </div>
 
-<!-- Teaser figure placeholder: replace assets/teaser.png once available -->
-<!-- <div align="center"><img src="assets/teaser.png" width="800"/></div> -->
-
----
-
 ## 🔍 Overview
+**VPGGT** extends the VGGT/ family towards embodied systems whose pose priors are **real sensor
+dead-reckoning** (IMU, wheel odometry, EM/optical trackers) rather than ground truth. Two problems are studied:
+1. **Noisy Prior Formulation** — training and evaluating with priors that follow physical error laws
+   (time drift, distance drift, i.i.d.) on four platforms, plus a measurement-level IMU strap-down prior on TartanAir-V2.
+2. **Prior Dilution** — per-layer token conditioning does not transmit a prior faithfully (with a GT pose prior,
+   OmniVGGT reaches RTA@5 92.5 / RTA@2 67.7 on held-out TartanAir-V2, and it can be pulled *below* a real IMU prior).
 
-**VPGGT** is a embodied foundation model that integrates **vision priors** (depth, camera intrinsics, pose) into the Visual Geometry Grounded Transformer framework via a dual-pathway **Prior Connection** mechanism. It achieves state-of-the-art performance on 3D reconstruction, depth estimation, and camera pose recovery across diverse scene types — with graceful degradation as prior quality varies.
+The mechanism under study is the **Prior Residual Connection (PRC)**: the prior enters the camera head's *output
+space* as an identity path (zero parameters); the pretrained refinement operator corrects it. **Metric scale** is
+recovered in closed form from any metric prior (pose or depth); a detached **scale readout head** (Stage S) covers
+windows without a metric prior. All numbers regenerate from `outputs/bench` with full provenance.
 
----
+> Status: mechanism paper in progress. Released checkpoints, paper link and final numbers: **[TODO]**.
 
 ## 🔧 Installation
-
 ```bash
-conda create -n vpggt python=3.10
-conda activate vpggt
-pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 \
-    --index-url https://download.pytorch.org/whl/cu128
+conda create -n vpggt python=3.10 && conda activate vpggt
+pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
+mkdir -p checkpoints  # OmniVGGT.safetensors (https://huggingface.co/Livioni/OmniVGGT), VGGT-1B.pt (facebook/VGGT-1B)
 ```
 
----
-
 ## 🚀 Quick Start
-
 ```python
 import torch
+from safetensors.torch import load_file
 from vpggt.models.vpggt import VPGGT
 from vpggt.utils.pose_enc import pose_encoding_to_extri_intri
 from visual_util import load_images_and_cameras
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = "cuda"
+model = VPGGT(use_prior_init=True)                       # PRC on; set False for the OmniVGGT path
+sd = load_file("checkpoints/OmniVGGT.safetensors")      # or a VPGGT checkpoint
+model.load_state_dict(sd, strict=False); model.to(device).eval()
 
-# Load model
-model = VPGGT().to(device)
-from safetensors.torch import load_file
-model.load_state_dict(load_file("checkpoints/VPGGT.safetensors"), strict=True)
-model.eval()
-
-# Load inputs
-images, extrinsics, intrinsics, depthmaps, masks, depth_indices, camera_indices = \
-    load_images_and_cameras(
-        image_folder="example/office/images/",
-        camera_folder=None,   # optional
-        depth_folder=None,    # optional
-        target_size=518
-    )
-
-inputs = {
-    'images':           images.to(device),
-    'extrinsics':       extrinsics.to(device),
-    'intrinsics':       intrinsics.to(device),
-    'depth':            depthmaps.to(device),
-    'mask':             masks.to(device),
-    'depth_prior_index':   depth_indices,
-    'camera_prior_index':  camera_indices,
-}
-
+images, extrinsics, intrinsics, depthmaps, masks, depth_idx, cam_idx = load_images_and_cameras(
+    image_folder="example/office/images/", camera_folder="example/office/cameras/", depth_folder=None, target_size=518)
+# cam_idx: frames that carry a (possibly noisy, metric) pose prior; frame 0 must be among them.
 with torch.no_grad():
-    predictions = model(**inputs)
+    pred = model.inference(images=images.to(device), extrinsics=extrinsics.to(device), intrinsics=intrinsics.to(device),
+                           depth=depthmaps.to(device), mask=masks.to(device),
+                           depth_prior_index=depth_idx, camera_prior_index=cam_idx, num_iterations=4)
+extrinsic, intrinsic = pose_encoding_to_extri_intri(pred["pose_enc"], images.shape[-2:])
 ```
+CLI (viser) — identical to OmniVGGT: `python inference.py --image_folder ... [--camera_folder ...] [--depth_folder ...] [--save_glb]`.
+Input format, optional folders and the "first image must carry camera info" rule are inherited unchanged from OmniVGGT.
 
-### CLI Options
-
+## 🎲 Generating Noisy Pose Priors from GT
+Error laws live in `vpggt/datasets/utils/sensor_noise.py` (`SENSOR_PROFILES`):
+`inertial_consumer` / `inertial_handheld` (time drift), `odometric_wheel` (distance drift + ZUPT), `em_tracker` (i.i.d.).
+Heading drift acts about the gravity axis (estimated from the trajectory); a per-sequence device-grade multiplier
+(log-uniform 0.6–1.8) exposes a continuum of prior qualities.
 ```bash
-# Minimal — images only
-python inference.py --image_folder example/office/images/
-
-# Full options
-python inference.py \
-    --image_folder   example/office/images/ \
-    --camera_folder  example/office/cameras/ \   # optional auxiliary cameras
-    --depth_folder   example/office/depths/  \   # optional auxiliary depths
-    --target_size    518 \
-    \
-    --use_point_map  \       # point map instead of depth-based points
-    --mask_sky       \       # sky segmentation filter
-    --mask_black_bg  \       # mask pixels with RGB sum < 16
-    --mask_white_bg  \       # mask pixels with RGB > 240
-    \
-    --conf_threshold 25.0 \  # initial confidence threshold (%)
-    --port           8080 \  # viser server port
-    --background_mode \      # non-blocking server
-    \
-    --save_glb               # export as scene.glb
+# offline priors for the 4 training domains (v1-4 train, v5 archived), written next to the annotation caches
+python vpggt/scripts/generate_noisy_priors.py --n_versions 5 [--overwrite]
 ```
-
----
-
-## 📊 Input Format
-
-`image_folder` is required; `camera_folder` and `depth_folder` are **independently optional** — any subset combination is valid.
-
-<details>
-<summary>📁 Example folder layouts</summary>
-
+```python
+from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
+c2w_noisy = corrupt_trajectory(c2w_gt, SENSOR_PROFILES["inertial_consumer"], default_dt=0.1, rng=rng)  # [N,4,4], time-ordered, metric
 ```
-example/infinigen/
-├── cameras/   {26,33,81,91}_0_0001_0.txt   # all four
-├── depths/    {26,33,81,91}_0_0001_0.npy
-└── images/    {26,33,81,91}_0_0001_0.png
-```
+TartanAir-V2 uses a **measurement-level** prior: `vpggt/datasets/utils/imu_dr.py` corrupts the shipped noise-free 100 Hz IMU
+(`mems_consumer` / `mems_tactical` datasheet classes) and strap-down integrates it per window (`--prior imu` in eval).
+Training windows draw ONE prior source per window (clean GT with `prior_clean_prob=0.2`, else one noisy version);
+GT and noisy poses are never mixed inside a window. GT is always the supervision.
 
-```
-example/infinigen/
-├── cameras/   {26,91}_0_0001_0.txt          # partial cameras
-├── depths/    {33,81}_0_0001_0.npy          # partial depths
-└── images/    {26,33,81,91}_0_0001_0.png
-```
-
-</details>
-
-> **Note**: if any image carries auxiliary camera info, **the first image must include it**.  
-> Poses follow OpenCV `camera-to-world` convention; depth maps must align with their camera.  
-> Camera files: `.txt` (see [example](example/office/cameras/frame-000002.txt)); depth files: `.png` or `.npy`.
-
----
-
-## 🏋 Training
-
-### Prepare Datasets
-
-Follow [CUT3R preprocessing](https://github.com/CUT3R/CUT3R/blob/main/docs/preprocess.md). Each scene requires RGB, depth, extrinsics, and intrinsics; sky masks are optional.
-
-Scene layout (using `dl3dv` as example — see [`vpggt/datasets/dl3dv.py`](vpggt/datasets/dl3dv.py)):
-
-```
-dl3dv/1K/<scene_id>/dense/
-├── cam/           # camera params (extrinsics + intrinsics), frame_xxxxx.npz
-├── depth/         # depth maps, frame_xxxxx.npz
-├── outlier_mask/  # invalid depth regions, frame_xxxxx.png
-├── rgb/           # RGB frames, frame_xxxxx.png
-└── sky_mask/      # sky segmentation, frame_xxxxx.png
-```
-
-**First run** (build cache, `use_cache=False`):
+## 📦 Data
+Follow CUT3R preprocessing. Training domains: TartanAir-v1 (aerial), VKITTI2 (vehicular), TUM RGB-D (handheld), C3VD (endoscopic).
+TartanAir-V2 is evaluation-only. One module per dataset (`vpggt/datasets/{tartanair_v1,vkitti2,tum_rgbd,c3vd,tartanair_v2}.py`):
 ```bash
-python vpggt/datasets/dl3dv.py
+bash vpggt/scripts/inventory.sh > outputs/inventory.txt     # scene inventory (fills the held-out lists)
+bash vpggt/scripts/make_splits.sh                           # symlink splits -> datasets/splits/<name>_{train,test}; rebuilds caches + noisy priors
+python vpggt/datasets/tartanair_v1.py --viz 100 --views 8   # sanity visualization of one training item
 ```
 
-Key dataset config fields:
-
-| Field | Purpose |
-|---|---|
-| `dataset_location` | Path to raw dataset |
-| `use_cache` | `False` first run; `True` for training |
-| `top_k` | Nearest-camera sampling range per scene |
-| `z_far` | Max depth; pixels beyond are masked |
-| `quick` | Fast preview (first N scenes only) |
-
-### Training Config
-
-Key fields in `configs/train.py`:
-
-| Field | Default | Description |
-|---|---|---|
-| `output_dir` | `"outputs"` | Checkpoint & log root |
-| `exp_name` | `"vpggt"` | Run identifier |
-| `mixed_precision` | `"bf16"` | `"no"` / `"fp16"` / `"bf16"` |
-| `model_url` | VGGT-1B | Pretrained backbone URL |
-| `cam_drop_prob` | `0.1` | Camera prior dropout |
-| `depth_drop_prob` | `0.3` | Depth prior dropout |
-| `train_batch_images` | `24` | Images per batch |
-| `checkpointing_steps` | `10000` | Save frequency |
-| `wandb` | `False` | Enable W&B logging |
-
-### Launch
-
+## 🏋 Training — Architecture Ablation Candidates
+| ID | config | token injection (OmniVGGT path) | PRC anchor | backbone | status |
+|---|---|---|---|---|---|
+| C1 | `configs/abl_C1_omnivggt_noisy.py` | on | off | trained | main |
+| C2 | `configs/abl_C2_prc_full.py` | on | on | trained | main |
+| S | `configs/abl_S_scale_readout.py` | (winner) | (winner) | frozen; scale head only | after the winner |
+| C4 (opt.) | `configs/abl_C4_prc_only.py` | **off** (pose prior only) | on | trained | diagnostic |
+| C3 (opt.) | `configs/abl_C3_prc_dense.py` | on + dense | on | trained | scoped negative |
+| C2-K2 (opt.) | `configs/abl_C2k2_prc_K2.py` | on | on (K=2) | trained | after the eval-side K sweep |
 ```bash
-# Single GPU
-python train_vpggt.py --config configs/train.py
-
-# Multi-GPU (8×)
-accelerate launch --num_processes=8 train_vpggt.py --config configs/train.py
+bash vpggt/scripts/run_abl.sh C2        # train on 2 GPUs, then run the full evaluation suite and rebuild tables
+# or manually:
+accelerate launch --multi_gpu --num_processes 2 --mixed_precision bf16 train_vpggt.py --config configs/abl_C2_prc_full.py
 ```
+Every run writes `outputs/<exp_name>/vpggt_meta.json` (flags, hparams, git rev); the evaluator refuses flag/checkpoint mismatches.
 
----
+## 📊 Evaluation
+```bash
+bash vpggt/scripts/eval_problem.sh                                   # official OmniVGGT / VGGT / zero-training PRC
+bash vpggt/scripts/eval_suite.sh C2 outputs/abl-C2-prc-full/checkpoint-epoch-2/model.safetensors "--use_prior_init"
+python eval/make_tables.py --bench outputs/bench --out outputs/bench/tables
+```
+Rows: final @ coverage ratio (+ AA/AU/UU pair buckets), the prior itself (M*), IT0..IT{K-1}. Metrics: RRA/RTA@{2,5,15},
+AUC@{15,30}, ATE (sim3), ATE_m / scale_err / AbsRel_m (metric readout; source = pose > depth > learned > none), AbsRel / δ<1.25.
+Windows: (frames, stride) ∈ {(2,3),(10,1),(10,3),(10,5),(24,3),(24,5)}; V2 per environment × Easy/Hard, pooled into
+pre-registered vision-hard / vision-easy strata (`strata.csv`, median split of the reference no-prior RTA@5); held-out
+platform splits with platform-matched noise. Layout: `outputs/bench/{problem,abl}/<arch>__<data>__f<F>s<S>.{txt,jsonl}`,
+tables in `outputs/bench/tables/`.
+
+## 🖼 Visualization
+```bash
+python eval/export_prior_glb.py --scene datasets/processed/tartanair_v2/OldTownNight/Hard/P000 \
+    --out outputs/glb/oldtownnight --variants vggt:none omnivggt:gt C2:imu prior:imu gt:gt
+```
+GLB filenames carry the window's RTA@5; `*_summary.txt` gives the caption numbers.
+
+## 🗺 Roadmap
+- [x] Noisy prior formulation (4 platforms) + measurement-level IMU prior on TartanAir-V2
+- [x] Prior Residual Connection + zero-training probes
+- [x] Benchmark protocol with provenance (arch / ckpt sha / flags / git); vision-hard strata
+- [ ] Architecture ablation runs C1 / C2 (in progress); Stage S metric-scale readout on the winner
+- [ ] Held-out platform splits finalized; few-shot platform adaptation
+- [ ] Raw depth prior encoding (idealized GT depth in this work); streaming variant
 
 ## 🤝 Citation
 
@@ -207,13 +139,11 @@ accelerate launch --num_processes=8 train_vpggt.py --config configs/train.py
 }
 ```
 
----
 
 ## 📄 License
 
 MIT License — see [LICENSE](LICENSE).
 
----
 
 ## 🙏 Acknowledgments
 

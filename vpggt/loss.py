@@ -24,13 +24,14 @@ class MultitaskLoss(torch.nn.Module):
     - Point loss
     - Tracking loss (not cleaned yet, dirty code is at the bottom of this file)
     """
-    def __init__(self, camera=None, depth=None, point=None, track=None, **kwargs):
+    def __init__(self, camera=None, depth=None, point=None, track=None, scale=None, **kwargs):
         super().__init__()
         # Loss configuration dictionaries for each task
         self.camera = camera
         self.depth = depth
         self.point = point
         self.track = track
+        self.scale = scale
 
     def forward(self, predictions, batch) -> torch.Tensor:
         """
@@ -68,6 +69,12 @@ class MultitaskLoss(torch.nn.Module):
             point_loss = point_loss * self.point["weight"]
             total_loss = total_loss + point_loss
             loss_dict.update(point_loss_dict)
+            
+        # metric-scale readout, L1 in log space against the metric/normalized gauge ratio
+        if "scale_log" in predictions and self.scale is not None and "scale_log" in batch:
+            loss_scale = (predictions["scale_log"] - batch["scale_log"].to(predictions["scale_log"].dtype)).abs().mean()
+            total_loss = total_loss + loss_scale * self.scale["weight"]
+            loss_dict["loss_scale"] = loss_scale
         
         loss_dict["objective"] = total_loss
 
