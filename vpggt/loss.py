@@ -31,7 +31,7 @@ class MultitaskLoss(torch.nn.Module):
         self.depth = depth
         self.point = point
         self.track = track
-        self.scale = scale
+        # self.scale = scale
 
     def forward(self, predictions, batch) -> torch.Tensor:
         """
@@ -71,10 +71,10 @@ class MultitaskLoss(torch.nn.Module):
             loss_dict.update(point_loss_dict)
             
         # metric-scale readout, L1 in log space against the metric/normalized gauge ratio
-        if "scale_log" in predictions and self.scale is not None and "scale_log" in batch:
-            loss_scale = (predictions["scale_log"] - batch["scale_log"].to(predictions["scale_log"].dtype)).abs().mean()
-            total_loss = total_loss + loss_scale * self.scale["weight"]
-            loss_dict["loss_scale"] = loss_scale
+        # if "scale_log" in predictions and self.scale is not None and "scale_log" in batch:
+        #     loss_scale = (predictions["scale_log"] - batch["scale_log"].to(predictions["scale_log"].dtype)).abs().mean()
+        #     total_loss = total_loss + loss_scale * self.scale["weight"]
+        #     loss_dict["loss_scale"] = loss_scale
         
         loss_dict["objective"] = total_loss
 
@@ -96,7 +96,7 @@ def compute_camera_loss(
     pred_pose_encodings = pred_dict['pose_enc_list']
     # Binary mask for valid points per frame (B, N, H, W)
     point_masks = batch_data['valid_mask']
-    # Only consider frames with enough valid points (>100)
+    # Sample-level validity (VGGT upstream): a sample is used iff its FIRST frame has >100 valid points.   # [v3.4~ comment]
     valid_frame_mask = point_masks[:, 0].sum(dim=[-1, -2]) > 100
     # Number of prediction stages
     n_stages = len(pred_pose_encodings)
@@ -228,7 +228,7 @@ def compute_point_loss(predictions, batch, gamma=1.0, alpha=0.2, gradient_loss_f
     
     # Compute confidence-weighted regression loss with optional gradient loss
     loss_conf, loss_grad, loss_reg = regression_loss(pred_points, gt_points, gt_points_mask, conf=pred_points_conf,
-                                             gradient_loss_fn=gradient_loss_fn, gamma=gamma, alpha=alpha, valid_range=valid_range)
+                                             gradient_loss_fn=gradient_loss_fn or "", gamma=gamma, alpha=alpha, valid_range=valid_range)
     
     loss_dict = {
         f"loss_conf_point": loss_conf,

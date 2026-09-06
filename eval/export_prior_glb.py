@@ -26,6 +26,10 @@ from vpggt.utils.geometry import closed_form_inverse_se3
 from vpggt.utils.pose_enc import pose_encoding_to_extri_intri
 from vpggt.utils.misc import select_first_batch
 from visual_util import get_world_points_from_depth, predictions_to_glb
+from vpggt.utils.geometry import closed_form_inverse_se3, unproject_depth_map_to_point_map        # [v3.4~]
+from visual_util import predictions_to_glb                                                          # [v3.4] no get_world_points_from_depth (reads pose_enc)
+from eval.eval_prior_pose import (BASE, load_scene, prep_images, read_depth, pairwise_errors, summarize, scene_key,
+                                  SENSOR_PROFILES, corrupt_trajectory, window_dead_reckoning, load_axis_map)
 
 GLB_CONF_THRES = 0.0            # keep all points; matches inference.py default
 
@@ -86,6 +90,15 @@ def run_and_export(model, images, extr, intr, dims, prior_index,
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     glb.export(file_obj=out_path)
     print(f"  ✅ {out_path}")
+
+
+def to_glb(images, depth, depth_conf, extr_w2c, intr, path, target_dir):
+    """All numpy, batch dim removed. depth [S,H,W,1], extr [S,3,4], intr [S,3,3], images [S,3,H,W]."""
+    pts = unproject_depth_map_to_point_map(depth, extr_w2c, intr)                                   # [v3.4] explicit E/K, no pose_enc re-decoding
+    pred = {"images": images, "world_points_from_depth": pts, "depth_conf": depth_conf, "extrinsic": extr_w2c, "intrinsic": intr}
+    glb = predictions_to_glb(pred, conf_thres=0.0, filter_by_frames="All", mask_white_bg=False, show_cam=True, mask_sky=False,
+                             target_dir=target_dir, prediction_mode="Predicted Depth")
+    glb.export(file_obj=path); print("  ->", path)
 
 
 def main() -> None:

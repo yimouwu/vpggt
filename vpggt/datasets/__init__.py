@@ -27,13 +27,13 @@ from .c3vd import C3VD
 
 from vpggt.datasets.utils.transforms import ImgNorm, ColorJitter
 
-def get_data_loader(dataset, batch_size, num_workers=8,
-                    shuffle=True, drop_last=True, pin_mem=True):
+def get_data_loader(dataset, batch_size, num_workers=8, shuffle=True, drop_last=True, pin_mem=True,
+                    world_size=None, rank=None):
     import torch
     from vpggt.datasets.utils.misc import get_world_size, get_rank
     
-    world_size = get_world_size()
-    rank = get_rank()
+    world_size = get_world_size() if world_size is None else world_size
+    rank = get_rank() if rank is None else rank
     if isinstance(dataset, str):
         dataset = eval(dataset)
     

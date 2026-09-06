@@ -37,8 +37,7 @@ class ZeroAggregator(Aggregator):
                  qk_norm=True, 
                  rope_freq=100, 
                  init_values=0.01,
-                 enable_checkpoint=True,
-                 use_global_inject: bool = False):
+                 enable_checkpoint=True):
         super().__init__(img_size, 
                          patch_size, 
                          embed_dim, 
@@ -80,33 +79,13 @@ class ZeroAggregator(Aggregator):
             self.pose_embeddings.append(pose_emb)
             self.camera_adapters.append(cam_adapt)
             
-        self.use_global_inject = use_global_inject
-        if use_global_inject:
-            # ══ (b) DENSE ADAPTIVE INJECTION ══
-            # OmniVGGT already supplies the prior before every GLOBAL-attention
-            # layer: once pre-blocks (camera_adapters[0], i.e. before frame layer
-            # 0) and once after each frame block. (b) completes the schedule by
-            # supplying it before every FRAME-attention layer as well, so the
-            # prior is re-supplied before all 48 attention layers.
-            # Only aa_block_num - 1 = 23 groups are needed. The slot before frame
-            # layer 0 is already taken by camera_adapters[0], and the position
-            # AFTER the last global layer is followed by no attention layer at
-            # all; injecting there would be a head-input shortcut, which belongs
-            # to the output-space axis (c), not to this representation-space one.
-            self.pose_embeddings_global = nn.ModuleList()
-            self.camera_adapters_global = nn.ModuleList()
-            for _ in range(self.aa_block_num - 1):
-                pose_emb_g = nn.Linear(pose_hidden_dim, embed_dim)
-                cam_adapt_g = nn.Linear(embed_dim, embed_dim, bias=True)
-                nn.init.zeros_(cam_adapt_g.weight)
-                nn.init.zeros_(cam_adapt_g.bias)
-                self.pose_embeddings_global.append(pose_emb_g)
-                self.camera_adapters_global.append(cam_adapt_g)
-            
         self.depth_patch_embed = PatchEmbed(img_size=img_size,
                                             patch_size=patch_size,
                                             in_chans=2,
                                             embed_dim=embed_dim)
+
+        self.prior_rng = None
+        self.prior_stats = dict(calls=0, S=0, cam_empty=0, cam_frames=0, dep_empty=0, dep_frames=0)
         
     def _match_dtype(self, x, reference):
         return x.to(dtype=reference.dtype, device=reference.device)
@@ -150,13 +129,13 @@ class ZeroAggregator(Aggregator):
                 continue
 
             mean = valid.mean()
-            norm_b = depth_squeezed[b] / (mean + eps)
-
-            norm[b] = norm_b * mask[b]
+            
+            norm[b] = torch.where(mask[b] > 0, depth_squeezed[b] / (mean + eps), torch.zeros_like(depth_squeezed[b]))
 
         return norm.unsqueeze(-1)
     
     def select_camera_prior(self, S, cam_drop_prob=0.1, rng=None):
+        rng = rng if rng is not None else np.random.default_rng()
         rng = rng or np.random.default_rng()
 
         if rng.random() < cam_drop_prob:
@@ -172,6 +151,7 @@ class ZeroAggregator(Aggregator):
         return idx
     
     def select_depth_prior(self, S, depth_drop_prob=0.1, rng=None):
+        rng = rng if rng is not None else np.random.default_rng()
         rng = rng or np.random.default_rng()
 
         if rng.random() < depth_drop_prob:
@@ -189,7 +169,7 @@ class ZeroAggregator(Aggregator):
                 extrinsics: torch.Tensor, 
                 intrinsics: torch.Tensor,
                 depth: torch.Tensor,
-                mask: torch.Tensor,) -> Tuple[List[torch.Tensor], int]:
+                mask: torch.Tensor,) -> Tuple[List[torch.Tensor], int, torch.Tensor, torch.Tensor]:
         B, S, C_in, H, W = images.shape
         
         if C_in != 3:
@@ -211,8 +191,11 @@ class ZeroAggregator(Aggregator):
         camera_token = slice_expand_and_flatten(self.camera_token, B, S)
         register_token = slice_expand_and_flatten(self.register_token, B, S)
 
-        camera_prior_index = self.select_camera_prior(S, self.cam_drop_prob)
-        depth_prior_index  = self.select_depth_prior(S, self.depth_drop_prob)
+        camera_prior_index = self.select_camera_prior(S, self.cam_drop_prob, rng=self.prior_rng) if extrinsics is not None else []
+        depth_prior_index  = self.select_depth_prior(S, self.depth_drop_prob, rng=self.prior_rng)
+        st = self.prior_stats; st["calls"] += 1; st["S"] += S
+        st["cam_empty"] += int(len(camera_prior_index) == 0); st["cam_frames"] += len(camera_prior_index)
+        st["dep_empty"] += int(len(depth_prior_index) == 0);  st["dep_frames"] += len(depth_prior_index)
         
         if len(camera_prior_index) != 0:
             camera_prior_length = len(camera_prior_index)
@@ -274,10 +257,6 @@ class ZeroAggregator(Aggregator):
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
 
-
-        inj_index = camera_prior_index if self.inject_camera_prior else []
-        if not self.inject_camera_prior:
-            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
         camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
@@ -305,13 +284,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = inj_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = inj_index, 
-                        pose_encoding = pose_encoding
+                        tokens, B, S, P, C, global_idx, pos=pos
                     )
                 else:
                     raise ValueError(f"Unknown attention type: {attn_type}")
@@ -338,6 +316,9 @@ class ZeroAggregator(Aggregator):
         
         if C_in != 3:
             raise ValueError(f"Expected 3 input channels, got {C_in}")
+
+        camera_prior_index = self._check_prior_index(camera_prior_index, S, "camera_prior_index", need_first=True)
+        depth_prior_index  = self._check_prior_index(depth_prior_index,  S, "depth_prior_index",  need_first=False)
 
         # Normalize images and reshape for patch embed
         images = (images - self._resnet_mean) / self._resnet_std
@@ -414,14 +395,7 @@ class ZeroAggregator(Aggregator):
         if len(camera_prior_index) != 0:
             prior_pose_enc_full[:, camera_idx_tensor] = pose_encoding.to(torch.float32)
             prior_mask[:, camera_idx_tensor] = 1.0
-            
-        if len(camera_prior_index) != 0 and 0 not in camera_prior_index:
-            raise ValueError("camera_prior_index must contain frame 0 when any prior is given "
-                             "(prior is normalized w.r.t. its first frame; the head's reference is frame 0)")
 
-        inj_index = camera_prior_index if self.inject_camera_prior else []
-        if not self.inject_camera_prior:
-            prior_camera_token = torch.zeros(K, 1, C, device=depth.device, dtype=camera_token.dtype)
         camera_token = camera_token + self.camera_adapters[0](prior_camera_token)
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
@@ -449,13 +423,12 @@ class ZeroAggregator(Aggregator):
             for attn_type in self.aa_order:
                 if attn_type == "frame":
                     tokens, frame_idx, frame_intermediates = self._process_frame_attention(
-                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = inj_index,
+                        tokens, B, S, P, C, frame_idx, pos=pos, index = index + 1, camera_prior_index = camera_prior_index,
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos, index = index, camera_prior_index = inj_index,
-                        pose_encoding = pose_encoding
+                        tokens, B, S, P, C, global_idx, pos=pos
                     )
                 else:
                     raise ValueError(f"Unknown attention type: {attn_type}")
@@ -469,6 +442,16 @@ class ZeroAggregator(Aggregator):
         del frame_intermediates
         del global_intermediates
         return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
+    
+    @staticmethod
+    def _check_prior_index(idx, S, name, need_first):
+        idx = sorted(int(i) for i in (idx or []))
+        if len(idx) != len(set(idx)) or any(i < 0 or i >= S for i in idx):
+            raise ValueError(f"{name}={idx}: indices must be unique and in [0,{S})")
+        if need_first and idx and idx[0] != 0:
+            raise ValueError(f"{name}={idx}: frame 0 must carry a prior whenever any frame does "
+                             "(the prior is normalized w.r.t. its first frame; the head's reference is frame 0)")
+        return idx
 
     def _process_frame_attention(self, tokens, B, S, P, C, frame_idx, pos=None, index=None, camera_prior_index=None,
                          pose_encoding=None, register_shape = None, P_old = None):
@@ -479,7 +462,7 @@ class ZeroAggregator(Aggregator):
         if tokens.shape != (B * S, P, C):
             tokens = tokens.view(B, S, P, C).view(B * S, P, C)
 
-        if pos is not None and pos.shape != (B * S, P, 2):
+        if pos is not None and self.patch_start_idx > 0:  # if pos is not None and pos.shape != (B * S, P, 2):
             pos = pos.view(B, S, P, 2).view(B * S, P, 2)
 
         intermediates = []
@@ -506,9 +489,9 @@ class ZeroAggregator(Aggregator):
             blk = self.frame_blocks[frame_idx]
             if self.use_checkpoint and self.training:
                 tokens = checkpoint(
-                    lambda inp, p: blk(inp, pos=p,),
+                    blk,
                     tokens,
-                    pos,
+                    pos=pos,
                     use_reentrant=False
                 )
             else:
@@ -518,66 +501,3 @@ class ZeroAggregator(Aggregator):
             intermediates.append(tokens.view(B, S, P, C))
 
         return tokens, frame_idx, intermediates
-    
-    def _process_global_attention(self, tokens, B, S, P, C, global_idx, pos=None,
-                                  index=None, camera_prior_index=None, pose_encoding=None):
-        """
-        Process global attention blocks. We keep tokens in shape (B, S*P, C).
-
-        If use_global_inject, apply after each global block the same
-        injection as after each frame block: a layer-specific pose encoder
-        followed by a zero-initialized adapter, added to the camera slot only
-        (register/patch slots receive zero, exactly as in the frame-side
-        injection where those slots of injection_tokens are zeros).
-        """
-        if tokens.shape != (B, S * P, C):
-            tokens = tokens.view(B, S, P, C).view(B, S * P, C)
-
-        if pos is not None and pos.shape != (B, S * P, 2):
-            pos = pos.view(B, S, P, 2).view(B, S * P, 2)
-
-        intermediates = []
-
-        # build the camera-slot injection once per block group.
-        # index == aa_block_num - 1 is the LAST global block: its output leaves
-        # the backbone, so injecting after it would be an output-side shortcut.
-        if self.use_global_inject and index is not None and index < self.aa_block_num - 1:
-            K = B * S
-            if len(camera_prior_index) != 0:
-                camera_prior_length = len(camera_prior_index)
-                camera_idx_tensor = torch.tensor(camera_prior_index, device=tokens.device)
-                prior_camera_token = self.pose_embeddings_global[index](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
-                camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=prior_camera_token.dtype)
-                camera_rows = (torch.arange(B, device=tokens.device).unsqueeze(1) * S + camera_idx_tensor.unsqueeze(0)).reshape(-1)
-                camera_full[camera_rows] = prior_camera_token.to(dtype=camera_full.dtype)
-            else:
-                camera_full = torch.zeros(K, 1, C, device=tokens.device, dtype=tokens.dtype)
-            camera_injection = self.camera_adapters_global[index](camera_full)   # [B*S, 1, C], zero-init: safe
-        else:
-            camera_injection = None
-
-        # by default, self.aa_block_size=1, which processes one block at a time
-        for _ in range(self.aa_block_size):
-            blk = self.global_blocks[global_idx]   
-            if self.use_checkpoint and self.training:
-                tokens = checkpoint(
-                    lambda inp, p: blk(inp, pos=p, ),        
-                    tokens,
-                    pos,
-                    use_reentrant=False
-                )
-            else:
-                tokens = blk(tokens, pos=pos, )
-
-            # inject AFTER the global block and BEFORE the next frame block,
-            # which is the same point in the graph, mirroring the frame-side
-            # order so the global half of output_list carries the injection.
-            if camera_injection is not None:
-                t = tokens.view(B, S, P, C).view(B * S, P, C)
-                t = torch.cat([t[:, :1] + camera_injection.to(dtype=t.dtype), t[:, 1:]], dim=1)
-                tokens = t.view(B, S, P, C).view(B, S * P, C)
-
-            global_idx += 1
-            intermediates.append(tokens.view(B, S, P, C))
-
-        return tokens, global_idx, intermediates

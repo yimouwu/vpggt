@@ -39,6 +39,8 @@ class CameraHead(nn.Module):
     Protocol: if any frame carries a prior, frame 0 must be one of them (the prior is
     normalized w.r.t. its first anchored frame; the head's reference frame is frame 0);
     ZeroAggregator.inference asserts this.
+    K (num_iterations) is this head's hyper-parameter: the constructor holds the default,
+    forward(num_iterations=...) overrides it (evaluation-time K sweep). 
     """
 
     def __init__(
@@ -52,7 +54,7 @@ class CameraHead(nn.Module):
         trans_act: str = "linear",
         quat_act: str = "linear",
         fl_act: str = "relu",  # Field of view activations: ensures FOV values are positive.
-        use_prior_init: bool = False,  # prior residual connection 
+        use_prior_init: bool = False,  # PRC(prior residual connection)
     ):
         super().__init__()
 
@@ -98,11 +100,18 @@ class CameraHead(nn.Module):
             out_features=self.target_dim,
             drop=0,
         )
-        
-        # prior residual connection flags
-        self.use_prior_init = use_prior_init
-        
+
+        # Guarantees (exact; do not overstate): PRC adds no parameters. With use_prior_init=False, or with an
+        # all-zero prior mask, the computation is identical to OmniVGGT. With a prior, iteration 0 is identical
+        # to OmniVGGT (the anchor is applied AFTER it is recorded); iterations 1..K-1 start from the anchored
+        # state, so the final output differs. The anchor is a direct prior-to-estimate path; whether the learned
+        # corrections preserve it is measured, not assumed (a correction can learn delta = -anchor + vision).
+        # K (num_iterations) is a FORWARD-time argument exactly as in OmniVGGT (default 4): the training loop
+        # passes cfg.camera_iterations, the evaluator sweeps it. K=1 returns iteration 0 only (the anchored
+        # state is never read out), so K=2 is the smallest K at which PRC touches the output.
+        self.use_prior_init = use_prior_init    # prior residual connection flags   
         self.last_gauge_s = None          # [B,1,1] diagnostic, set whenever the anchor is applied
+        self.last_t0_norm = None          # [B]     diagnostic: iteration-0 translation norm of frame 0 
 
     def forward(self, aggregated_tokens_list: list, num_iterations: int = 4, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
         """
@@ -111,9 +120,9 @@ class CameraHead(nn.Module):
         Args:
             aggregated_tokens_list (list): List of token tensors from the network;
                 the last tensor is used for prediction.
-            num_iterations (int, optional): Number of iterative refinement steps. Defaults to 4.
-            prior_pose_enc (torch.Tensor, optional): Prior camera pose encoding [B,S,9].   
-            prior_mask (torch.Tensor, optional): 1 on frames carrying a prior [B,S].       
+            num_iterations (int, optional): Number of iterative refinement steps. None -> self.num_iterations.   # [v3.2]
+            prior_pose_enc (Tensor, optional): [B,S,9] normalized pose prior per frame.   # [VPGGT+ PRC]
+            prior_mask (Tensor, optional): [B,S] 1 on frames carrying a prior.            # [VPGGT+ PRC]
 
         Returns:
             list: A list of predicted camera encodings (post-activation) from each iteration.
@@ -124,8 +133,8 @@ class CameraHead(nn.Module):
         # Extract the camera tokens
         pose_tokens = tokens[:, :, 0]
         pose_tokens = self.token_norm(pose_tokens)
-        
-        pred_pose_enc_list = self.trunk_fn(pose_tokens, num_iterations, prior_pose_enc, prior_mask)
+
+        pred_pose_enc_list = self.trunk_fn(pose_tokens, int(num_iterations), prior_pose_enc, prior_mask)
         return pred_pose_enc_list
 
     def trunk_fn(self, pose_tokens: torch.Tensor, num_iterations: int, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
@@ -187,16 +196,15 @@ class CameraHead(nn.Module):
         return pred_pose_enc_list
     
     def _prior_residual_connection(self, pred: torch.Tensor, prior: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """pred: iteration-0 estimate [B,S,9] (model gauge); prior: normalized prior [B,S,9];
-        mask: [B,S]. Returns the anchored state: gauge-aligned prior on anchored frames,
-        the iteration-0 estimate elsewhere. Detached (gradients flow only into deltas)."""
         m = mask.to(pred.dtype).unsqueeze(-1)                                        # [B,S,1]
         prior = prior.to(pred.dtype)
-        num = (pred[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
-        den = (prior[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
-        s = torch.where(den > 1e-4, num / den.clamp(min=1e-6), torch.ones_like(num))   # [B,1,1]
+        mg = m.clone(); mg[:, 0] = 0.0                                               # gauge ratio over anchored frames >= 1
+        num = (pred[..., :3].norm(dim=-1, keepdim=True) * mg).sum(dim=1, keepdim=True)
+        den = (prior[..., :3].norm(dim=-1, keepdim=True) * mg).sum(dim=1, keepdim=True)
+        s = torch.where(den > 1e-4, num / den.clamp(min=1e-6), torch.ones_like(num))   # [B,1,1]; heuristic, logged
         anchor = torch.cat([s * prior[..., :3], prior[..., 3:]], dim=-1)             # norms only; R, FoV untouched
         self.last_gauge_s = s.detach()
+        self.last_t0_norm = pred[:, 0, :3].norm(dim=-1).detach()
         return (m * anchor + (1.0 - m) * pred).detach()
 
 

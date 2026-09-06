@@ -301,6 +301,9 @@ parser.add_argument("--conf_threshold",type=float,default=25.0,help="Initial per
 # Export options
 parser.add_argument("--save_glb",action="store_true",help="Save the output as a GLB file")
 
+parser.add_argument("--checkpoint", type=str, default="checkpoints/OmniVGGT.safetensors")
+parser.add_argument("--use_prior_init", action="store_true", help="enable the Prior Residual Connection")
+
 def main():
     """
     Main function for the VPGGT demo with viser for 3D visualization.
@@ -318,10 +321,11 @@ def main():
 
     # Initialize and load VPGGT model
     print("Initializing and loading VPGGT model...")
-    model = VPGGT()
+    model = VPGGT(use_prior_init=args.use_prior_init)
     # Load weights from local checkpoints
-    state_dict = load_file("checkpoints/OmniVGGT.safetensors") # VPGGT.safetensors
-    model.load_state_dict(state_dict, strict=True)
+    sd = load_file(args.checkpoint) if args.checkpoint.endswith(".safetensors") else torch.load(args.checkpoint, map_location="cpu") # state_dict = load_file("checkpoints/OmniVGGT.safetensors") # VPGGT.safetensors
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    assert not missing, f"missing keys: {missing[:8]}"; print(f"[load] unexpected (ignored): {len(unexpected)}") 
     model.to(device).eval()
 
     # Load input data

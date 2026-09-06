@@ -22,6 +22,13 @@ space* as an identity path (zero parameters); the pretrained refinement operator
 recovered in closed form from any metric prior (pose or depth); a detached **scale readout head** (Stage S) covers
 windows without a metric prior. All numbers regenerate from `outputs/bench` with full provenance.
 
+(## 📏 Metric scale
+alpha (metres per model-gauge unit) is read out in closed form from whatever metric evidence exists — a metric pose
+prior on ≥2 anchored frames (sim(3) fit) or a metric depth prior on ≥1 frame (ratio of sums); pose and depth share
+the VGGT gauge, so both estimate the same alpha and their agreement is reported. A detached scale readout head
+(Stage S) is consulted only for windows without a metric prior; it is a vision prior, not a measurement.
+`--scale_policy priority` (depth > pose > learned) is the default; `fuse` is inverse-variance in log space.)
+
 > Status: mechanism paper in progress. Released checkpoints, paper link and final numbers: **[TODO]**.
 
 ## 🔧 Installation
@@ -59,7 +66,7 @@ Input format, optional folders and the "first image must carry camera info" rule
 
 ## 🎲 Generating Noisy Pose Priors from GT
 Error laws live in `vpggt/datasets/utils/sensor_noise.py` (`SENSOR_PROFILES`):
-`inertial_consumer` / `inertial_handheld` (time drift), `odometric_wheel` (distance drift + ZUPT), `em_tracker` (i.i.d.).
+`inertial_consumer` / `inertial_handheld` (time drift), `odometric_wheel` (distance drift + ZUPT), `em_tracker/optical_tracker` (i.i.d.).
 Heading drift acts about the gravity axis (estimated from the trajectory); a per-sequence device-grade multiplier
 (log-uniform 0.6–1.8) exposes a continuum of prior qualities.
 ```bash
@@ -85,14 +92,13 @@ python vpggt/datasets/tartanair_v1.py --viz 100 --views 8   # sanity visualizati
 ```
 
 ## 🏋 Training — Architecture Ablation Candidates
-| ID | config | token injection (OmniVGGT path) | PRC anchor | backbone | status |
-|---|---|---|---|---|---|
-| C1 | `configs/abl_C1_omnivggt_noisy.py` | on | off | trained | main |
-| C2 | `configs/abl_C2_prc_full.py` | on | on | trained | main |
-| S | `configs/abl_S_scale_readout.py` | (winner) | (winner) | frozen; scale head only | after the winner |
-| C4 (opt.) | `configs/abl_C4_prc_only.py` | **off** (pose prior only) | on | trained | diagnostic |
-| C3 (opt.) | `configs/abl_C3_prc_dense.py` | on + dense | on | trained | scoped negative |
-| C2-K2 (opt.) | `configs/abl_C2k2_prc_K2.py` | on | on (K=2) | trained | after the eval-side K sweep |
+| ID | config | PRC anchor | backbone | status |
+|---|---|---|---|---|
+| C1 | `configs/abl_C1_omnivggt_noisy.py` | off | trained | main — OmniVGGT architecture + Noisy Prior Formulation |
+| C2 | `configs/abl_C2_prc_full.py` | on | trained | main |
+| S | `configs/abl_S_scale_readout.py` | (winner) | frozen; scale head only | after the winner |
+| C2-K2 (opt.) | `configs/abl_C2k2_prc_K2.py` | on (K=2) | trained | after the eval-side K sweep |
+The token-injection path is OmniVGGT's, unchanged, in every candidate.
 ```bash
 bash vpggt/scripts/run_abl.sh C2        # train on 2 GPUs, then run the full evaluation suite and rebuild tables
 # or manually:

@@ -8,9 +8,9 @@ the network must learn to discount and because a single dataset (TartanAir)
 contains randomized aerial, ground and handheld motion:
 
   drift_time     pure inertial dead reckoning. Yaw is unobservable and drifts
-                 with TIME (gyro bias); roll and pitch are gravity-bounded;
-                 translation error grows with TIME (velocity bias from
-                 accelerometer bias double integration), so the platform drifts
+                 with TIME (gyro bias); roll and pitch receive small white increments (a short-window random walk; gravity aiding is NOT modelled);
+                 translation error grows linearly with TIME through a velocity-bias term: a pose-level SURROGATE calibrated to
+#                the measurement-level integrator's window statistics, not a double-integration model), so the platform drifts
                  even at hover.
   drift_distance wheel odometry aided by a gyro. Translation error grows with
                  DISTANCE (wheel scale error) and a zero-velocity update freezes
@@ -109,11 +109,11 @@ def draw_grade(profile: dict, rng: np.random.Generator) -> dict:
     return out
 
 
-# ═══ gravity-referenced rotation noise ═══
+# gravity-referenced rotation noise
 def estimate_up_axis(c2w: np.ndarray):
-    """World up-axis from the trajectory: OpenCV camera y (down) anti-aligns with gravity
-    for roughly level rigs. Returns None when the cameras are not level on average
-    (|mean| < 0.5, e.g. endoscopy) -> caller falls back to the legacy axes."""
+    """Camera-up HEURISTIC (not gravity observability): mean of -y_cam over the trajectory; accepted when its norm
+    exceeds 0.5 (consistent attitude), rejected otherwise -> caller uses the camera-axis parameterization. A rig
+    that is consistently rolled is accepted with a wrong axis; when gravity metadata exists it must take precedence."""
     up = -c2w[:, :3, 1].mean(0)
     n = np.linalg.norm(up)
     return up / n if n > 0.5 else None

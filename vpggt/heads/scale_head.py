@@ -8,14 +8,16 @@ from vpggt.layers import Mlp
 class ScaleHead(nn.Module):
     """log(alpha) readout, alpha = metres per unit of the model gauge (VGGT normalization).
 
-    Reads the REGISTER tokens of the last aggregator layer (frame+global concat, 2C). They
-    already exist in VGGT, take part in every attention layer, and are consumed by no other
-    head, so no new token is added to the pretrained sequence. The input is DETACHED: the
-    head is a pure readout and never shapes the backbone, which keeps the pose/depth
-    ablation confound-free and lets the head be trained post hoc on a frozen model.
-    Zero-init last layer -> alpha = 1 at initialization.
-    Used only when no metric prior is present; with a metric pose prior (>=2 frames) or a
-    metric depth prior (>=1 frame) the closed-form alpha is exact and preferred (see eval).
+    Epistemic status: a VISION PRIOR (typical object sizes / camera heights), not a measurement.
+    It is consulted only when no metric prior is present; a metric pose prior (>=2 anchored
+    frames) or a metric depth prior (>=1 frame) yields alpha in closed form and is preferred
+    (see eval.metric_readout).
+
+    Reads the special tokens of the last aggregator layer (camera + register, frame+global
+    concat = 2C): they exist in VGGT, take part in every attention layer, and no other head
+    consumes the registers, so no token is added to the pretrained sequence. Input DETACHED:
+    the head never shapes the backbone, which keeps the pose ablation (C1/C2) confound-free
+    and lets it be trained post hoc on a frozen winner. Zero-init last layer -> alpha = 1.
     """
 
     def __init__(self, dim_in: int = 2048, hidden: int = 512, detach: bool = True):
@@ -30,6 +32,6 @@ class ScaleHead(nn.Module):
         tok = aggregated_tokens_list[-1]                       # [B,S,P,2C]
         if self.detach:
             tok = tok.detach()
-        reg = tok[:, :, 1:patch_start_idx].float()             # register tokens [B,S,R,2C]
-        x = self.norm(reg.mean(dim=(1, 2)))                    # scene-level pooling over frames and registers
+        spec = tok[:, :, :patch_start_idx].float()             # camera + register tokens [B,S,1+R,2C]   # [v3.2~] was: tok[:, :, 1:patch_start_idx]
+        x = self.norm(spec.mean(dim=(1, 2)))                   # scene-level pooling over frames and special tokens
         return self.mlp(x).squeeze(-1)                         # [B] log alpha

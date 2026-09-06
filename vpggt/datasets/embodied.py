@@ -185,8 +185,7 @@ class EmbodiedScenes(BaseStereoViewDataset):
             anchor = self.full_idxs[index]
             top_k = min(self.top_k, len(self.rank[anchor]))
             rest = self.rank[anchor][:top_k]
-            full_idx = [anchor] + np.random.choice(list(rest), size=num - 1,
-                                                   replace=True).tolist()
+            full_idx = [anchor] + rng.choice(list(rest), size=num - 1, replace=True).tolist()
         else:
             full_idx = [self.full_idxs[index]]
 

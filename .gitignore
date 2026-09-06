@@ -155,3 +155,5 @@ skyseg.onnx
 *.egg-info
 
 datasets_preprocess/src/
+
+Architecture_Ablations_Candidates__and__Design_docs/

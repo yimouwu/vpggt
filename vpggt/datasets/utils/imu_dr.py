@@ -120,14 +120,16 @@ def integrate_gyro(w, t, t_start=None, w_prev=None):
 
 
 def window_dead_reckoning(scene_dir, c2w_gt, i0, i1, M=None, frame_dt=0.1,
-                          spec=None, bias=None, rng=None):
+                          spec=None, bias=None, rng=None, warn_dt=None):
     """Second-order strap-down DR over frames [i0, i1]. Returns [n,4,4] c2w.
 
-    The launch fix is (pose, attitude, velocity) at frame i0's timestamp:
-    velocity comes from vel_world[-1] of frame i0 (exact at anchor time),
-    falling back to GT differencing. Corruption (spec/bias) enters through
-    the MEASUREMENTS only; the fix itself is clean, matching the
-    relative-pose-prior semantics of a re-anchored window.
+    [v3.4] The integrator tracks its own state time t_state (anchored at frame i0's camera time) and
+    integrates from t_state to every later IMU sample; samples at or before t_state are skipped (no
+    double counting at frame boundaries), and the state is propagated to each frame's t_cam (ZOH on the
+    last sample) before it is read out, so the reported pose is at the camera time regardless of whether
+    the npz places its last sample AT t_cam or one period before. Label for the paper: measurement-
+    corrupted SIMULATED inertial prior with ORACLE initial state (GT pose/attitude, vel_world) and
+    gravity-compensated acceleration (acc_nograv_body). It is not an unaided INS.
     """
     M = DEFAULT_AXIS_MAP if M is None else M
     spec = IMU_SPECS.get(spec, spec) if isinstance(spec, str) else spec
@@ -135,70 +137,61 @@ def window_dead_reckoning(scene_dir, c2w_gt, i0, i1, M=None, frame_dt=0.1,
         rng = np.random.default_rng()
     if spec is not None and bias is None:
         bias = draw_imu_biases(spec, rng)
+    warn_dt = frame_dt if warn_dt is None else warn_dt
 
     def corrupt(gy, ac, t):
         if spec is None:
             return gy, ac
         rate = 1.0 / max(float(np.median(np.diff(t))) if len(t) > 1 else frame_dt / 10, 1e-4)
-        gy = gy + bias[0] + rng.normal(0.0, spec["gyro_nd"] * np.sqrt(rate), gy.shape)
-        ac = ac + bias[1] + rng.normal(0.0, spec["acc_nd"] * np.sqrt(rate), ac.shape)
-        return gy, ac
+        return (gy + bias[0] + rng.normal(0.0, spec["gyro_nd"] * np.sqrt(rate), gy.shape),
+                ac + bias[1] + rng.normal(0.0, spec["acc_nd"] * np.sqrt(rate), ac.shape))
 
     n = i1 - i0 + 1
-    poses = np.tile(np.eye(4), (n, 1, 1))
-    poses[0] = c2w_gt[i0]
-    Rw = c2w_gt[i0][:3, :3].copy()
-    p = c2w_gt[i0][:3, 3].copy()
+    poses = np.tile(np.eye(4), (n, 1, 1)); poses[0] = c2w_gt[i0]
+    Rw = c2w_gt[i0][:3, :3].copy(); p = c2w_gt[i0][:3, 3].copy()
+    state = dict(Rw=Rw, p=p, v=None, w_prev=None, a_prev=None, t=None)
 
-    # anchor sample = frame i0's LAST sample (sits exactly at the anchor time)
-    w_prev = a_prev = None
-    v = None
-    try:
-        t0_, gy0_, ac0_, _, vel0_, tcam0_ = _load_frame(scene_dir, i0)      # ══+tcam ══
+    def step(dt, w, a):
+        s = state
+        dth = (0.5 * (s["w_prev"] + w) * dt + (dt * dt / 12.0) * np.cross(s["w_prev"], w)) if s["w_prev"] is not None else w * dt
+        R_end = s["Rw"] @ Rotation.from_rotvec(dth).as_matrix()
+        a_w = 0.5 * (s["Rw"] @ (s["a_prev"] if s["a_prev"] is not None else a) + R_end @ a)
+        s["p"] = s["p"] + s["v"] * dt + 0.5 * a_w * dt * dt
+        s["v"] = s["v"] + a_w * dt
+        s["Rw"], s["w_prev"], s["a_prev"] = R_end, w, a
+
+    try:   # anchor: last sample of frame i0 seeds the trapezoid; velocity fix propagated to the camera time
+        t0_, gy0_, ac0_, _, vel0_, tcam0_ = _load_frame(scene_dir, i0)
         if len(t0_) > 0:
             gy0_, ac0_ = corrupt(gy0_, ac0_, t0_)
-            w_prev, a_prev = M @ gy0_[-1], M @ ac0_[-1]
-        if vel0_ is not None and len(vel0_) > 0:
-            v = vel0_[-1].copy()                     # exact v(t_anchor), world frame
-            # ══ vel_world is sampled at t_imu, the anchor lives at t_cam. One
-            # IMU period of lag costs a*dt ~ 0.06 m/s, which integrates to ~6 mm per
-            # frame and to ~0.15 m per 24-frame window, i.e. it DOMINATES the clean
-            # dead-reckoning residual and hides datasheet-grade sensor noise.
-            if tcam0_ is not None and len(t0_) > 0 and tcam0_ > t0_[-1]:
-                v = v + (c2w_gt[i0][:3, :3] @ (M @ ac0_[-1])) * (tcam0_ - t0_[-1])
+            state["w_prev"], state["a_prev"] = M @ gy0_[-1], M @ ac0_[-1]
+            state["t"] = float(tcam0_) if tcam0_ is not None else float(t0_[-1])
+            if vel0_ is not None and len(vel0_) > 0:
+                v = vel0_[-1].copy()
+                if state["t"] > t0_[-1]:
+                    v = v + (state["Rw"] @ state["a_prev"]) * (state["t"] - float(t0_[-1]))
+                state["v"] = v
     except FileNotFoundError:
         pass
-    if v is None:
-        v = ((c2w_gt[i0 + 1][:3, 3] - c2w_gt[i0][:3, 3]) / frame_dt
-             if i0 + 1 < len(c2w_gt) else np.zeros(3))
+    if state["v"] is None:   # oracle fallback (GT differencing); documented as such
+        state["v"] = (c2w_gt[i0 + 1][:3, 3] - c2w_gt[i0][:3, 3]) / frame_dt if i0 + 1 < len(c2w_gt) else np.zeros(3)
 
-    t_prev_end = None
     for k in range(i0 + 1, i1 + 1):
-        t, gy, ac, t0, _, _ = _load_frame(scene_dir, k)                      # ══ 6-tuple ══
+        t, gy, ac, t_start, _, tcam = _load_frame(scene_dir, k)
         if len(t) == 0:
-            poses[k - i0] = poses[k - i0 - 1]
-            continue
-        gy, ac = corrupt(gy, ac, t)
-        gy = (M @ gy.T).T
-        ac = (M @ ac.T).T
-        t_start = t0 if t0 is not None else \
-            (t_prev_end if t_prev_end is not None else t[0] - frame_dt / 10)
-        times = np.concatenate([[t_start], t])
+            poses[k - i0] = poses[k - i0 - 1]; continue
+        gy, ac = corrupt(gy, ac, t); gy = (M @ gy.T).T; ac = (M @ ac.T).T
+        if state["t"] is None:
+            state["t"] = float(t_start) if t_start is not None else float(t[0]) - frame_dt / len(t)
         for j in range(len(t)):
-            dt = float(np.clip(times[j + 1] - times[j], 1e-4, frame_dt))
-            if w_prev is not None:
-                dtheta = 0.5 * (w_prev + gy[j]) * dt + (dt * dt / 12.0) * np.cross(w_prev, gy[j])   # ══ coning ══
-            else:
-                dtheta = gy[j] * dt
-            R_end = Rw @ Rotation.from_rotvec(dtheta).as_matrix()
-            a0 = Rw @ (a_prev if a_prev is not None else ac[j])
-            a1 = R_end @ ac[j]
-            a_w = 0.5 * (a0 + a1)                    # trapezoid, world frame
-            p = p + v * dt + 0.5 * a_w * dt * dt
-            v = v + a_w * dt
-            Rw = R_end
-            w_prev, a_prev = gy[j], ac[j]
-        t_prev_end = t[-1]
-        poses[k - i0, :3, :3] = Rw
-        poses[k - i0, :3, 3] = p
+            dt = float(t[j]) - state["t"]
+            if dt <= 0:                                   # sample at/before the state time: refresh the trapezoid memory only
+                state["w_prev"], state["a_prev"] = gy[j], ac[j]; continue
+            if dt > warn_dt:
+                print(f"[imu_dr] frame {k}: gap {dt:.4f}s > {warn_dt}s between samples")
+            step(dt, gy[j], ac[j]); state["t"] = float(t[j])
+        t_end = float(tcam) if tcam is not None else float(t[-1])
+        if t_end > state["t"]:                            # propagate to the camera timestamp
+            step(t_end - state["t"], state["w_prev"], state["a_prev"]); state["t"] = t_end
+        poses[k - i0, :3, :3] = state["Rw"]; poses[k - i0, :3, 3] = state["p"]
     return poses
