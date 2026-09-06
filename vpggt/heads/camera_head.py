@@ -39,7 +39,7 @@ class CameraHead(nn.Module):
     Protocol: if any frame carries a prior, frame 0 must be one of them (the prior is
     normalized w.r.t. its first anchored frame; the head's reference frame is frame 0);
     ZeroAggregator.inference asserts this.
-    K (num_iterations) is this head's hyper-parameter: the constructor holds the default,
+    K (num_iterations) is this head's hyper-parameter
     forward(num_iterations=...) overrides it (evaluation-time K sweep). 
     """
 
@@ -120,7 +120,7 @@ class CameraHead(nn.Module):
         Args:
             aggregated_tokens_list (list): List of token tensors from the network;
                 the last tensor is used for prediction.
-            num_iterations (int, optional): Number of iterative refinement steps. None -> self.num_iterations.   # [v3.2]
+            num_iterations (int, optional): Number of iterative refinement steps. num_iterations controls the outer refinement loop and defaults to 4.
             prior_pose_enc (Tensor, optional): [B,S,9] normalized pose prior per frame.   # [VPGGT+ PRC]
             prior_mask (Tensor, optional): [B,S] 1 on frames carrying a prior.            # [VPGGT+ PRC]
 
@@ -148,13 +148,14 @@ class CameraHead(nn.Module):
         Returns:
             list: List of activated camera encodings from each iteration.
         """
-        B, S, C = pose_tokens.shape  # S is expected to be 1.  # [B, S, C]; the trunk attends ACROSS the S frames.
+        B, S, C = pose_tokens.shape  # pose_tokens has shape [B, S, C].
         pred_pose_enc = None
         pred_pose_enc_list = []
         
         anchor_on = (self.use_prior_init and prior_pose_enc is not None
                      and prior_mask is not None and bool(prior_mask.any()))
         self.last_gauge_s = None
+        self.last_t0_norm = None
 
         for it in range(num_iterations):
             # Use a learned empty pose for the first iteration.

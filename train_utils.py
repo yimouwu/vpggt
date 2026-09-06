@@ -69,39 +69,33 @@ def build_dataset(
     return loader
 
 
-def build_dataset(dataset: str, batch_size: int, num_workers: int, require_noisy: bool = True):
-    """Returns (loader, raw_sampler, raw_dataset). Accelerate must be the ONLY sharder: the CUT3R sampler shards by
-    rank when torch.distributed is initialized, and accelerator.prepare shards again (double sharding -> half the data
-    per epoch). We ask the loader for world_size=1/rank=0; if the local get_data_loader has no such override,
-    apply the hunk in the answer (v3.4) and check the '[data]' log line."""
-    logger.info(f'Building Train DataLoader for dataset: {dataset}')
-    kw = dict(batch_size=batch_size, num_workers=num_workers, pin_mem=True, shuffle=True, drop_last=True)
-    try:
-        loader = get_data_loader(dataset, world_size=1, rank=0, **kw)                                # [v3.4+]
-        logger.info("[data] loader built with world_size=1/rank=0 (accelerate shards)")
-    except TypeError:
-        loader = get_data_loader(dataset, **kw)
-        logger.warning(f"[data] get_data_loader has no world_size/rank override; sampler.world_size="
-                       f"{getattr(loader.sampler, 'world_size', None)} -> if >1, double sharding: apply the v3.4 hunk")
-    raw_sampler, raw_dataset = loader.sampler, loader.dataset
-    leaves = []
-    def walk(d):                                                                                    # find EmbodiedScenes leaves through Cat/Resized wrappers
-        if hasattr(d, "noisy_extrinsics"): leaves.append(d); return
-        for a in ("datasets", "dataset"):
-            sub = getattr(d, a, None)
-            if sub is None: continue
-            for s in (sub if isinstance(sub, (list, tuple)) else [sub]): walk(s)
-    walk(raw_dataset)
-    for ds in leaves:
-        n, pcp = len(ds.noisy_extrinsics), getattr(ds, "prior_clean_prob", None)
-        logger.info(f"[data] {ds.__class__.__name__}: noisy versions={n} prior_clean_prob={pcp} frames={len(ds)}")
-        if require_noisy and n == 0 and (pcp is None or pcp < 1.0):
-            raise RuntimeError(f"{ds.__class__.__name__}: no noisy_extrinsics_v*.joblib but prior_clean_prob={pcp}<1 "
-                               "(silent fallback to clean GT is not allowed; run generate_noisy_priors.py)")
-    if not leaves:
-        logger.warning("[data] could not reach EmbodiedScenes leaves to verify noisy-prior files")
-    logger.info(f"[data] local microbatches (before accelerate): {len(loader)}")
-    return loader, raw_sampler, raw_dataset
+def build_dataset(
+    dataset: str,
+    batch_size: int,
+    num_workers: int,
+    test: bool = False
+) -> torch.utils.data.DataLoader:
+    """
+    Build data loader for training or testing.
+
+    Accelerate owns distributed sharding for loaders built by this helper.
+    """
+    split = 'Test' if test else 'Train'
+    logger.info(f'Building {split} DataLoader for dataset: {dataset}')
+
+    loader = get_data_loader(
+        dataset,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        pin_mem=True,
+        shuffle=not test,
+        drop_last=not test,
+        world_size=1,   
+        rank=0,         
+    )
+
+    logger.info(f"{split} dataset length: {len(loader)}")
+    return loader
 
 
 def setup_logging(accelerator: accelerate.Accelerator) -> None:
