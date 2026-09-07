@@ -69,35 +69,6 @@ def build_dataset(
     return loader
 
 
-def build_dataset(
-    dataset: str,
-    batch_size: int,
-    num_workers: int,
-    test: bool = False
-) -> torch.utils.data.DataLoader:
-    """
-    Build data loader for training or testing.
-
-    Accelerate owns distributed sharding for loaders built by this helper.
-    """
-    split = 'Test' if test else 'Train'
-    logger.info(f'Building {split} DataLoader for dataset: {dataset}')
-
-    loader = get_data_loader(
-        dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_mem=True,
-        shuffle=not test,
-        drop_last=not test,
-        world_size=1,   
-        rank=0,         
-    )
-
-    logger.info(f"{split} dataset length: {len(loader)}")
-    return loader
-
-
 def setup_logging(accelerator: accelerate.Accelerator) -> None:
     """Setup logging configuration for all processes."""
     logging.basicConfig(
@@ -165,29 +136,69 @@ def setup_tensorboard(cfg: Any, save_dir: str) -> Optional[SummaryWriter]:
 
 
 def load_model(cfg, device):
-    """Fail-closed: model_path must exist; no URL fallback; missing/unexpected keys outside the whitelists are errors.
-    Returns (model, sha8 of the loaded file)."""
-    model = VPGGT(enable_camera=cfg.get("enable_camera", True), enable_point=cfg.get("enable_point", True),
-                  enable_depth=cfg.get("enable_depth", True), cam_drop_prob=cfg.get("cam_drop_prob", 0.1),
-                  depth_drop_prob=cfg.get("depth_drop_prob", 0.1), use_prior_init=cfg.get("use_prior_init", False),
-                  enable_checkpoint=cfg.get("enable_checkpoint", True))                             # [v3.4] removed: camera_iterations, enable_scale
+    """
+    Load the local pretrained checkpoint.
+
+    Returns:
+        Tuple of (model, checkpoint SHA256 prefix).
+    """
+    # [FIX] Check the requested checkpoint before constructing the model.
     path = cfg.get("model_path", None)
     if not path or not os.path.isfile(path):
-        raise FileNotFoundError(f"model_path={path!r} not found (fail-closed: no download, no scratch training)")
+        raise FileNotFoundError(f"model_path={path!r} not found")
+
+    logger.info("Initializing VPGGT model...")
+    model = VPGGT(
+        enable_camera=cfg.get("enable_camera", True),
+        enable_point=cfg.get("enable_point", True),
+        enable_depth=cfg.get("enable_depth", True),
+        cam_drop_prob=cfg.get("cam_drop_prob", 0.1),
+        depth_drop_prob=cfg.get("depth_drop_prob", 0.1),
+        use_prior_init=cfg.get("use_prior_init", False),
+        enable_checkpoint=cfg.get("enable_checkpoint", True),
+    )
+
+    logger.info(f"Loading pretrained weights from local path {path}")
     if path.endswith(".safetensors"):
-        from safetensors.torch import load_file; sd = load_file(path)
+        from safetensors.torch import load_file
+        state_dict = load_file(path)
     else:
-        sd = torch.load(path, map_location="cpu")
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    ok_u = tuple(cfg.get("allowed_unexpected_prefixes", ("track_head.",)))
-    ok_m = tuple(cfg.get("allowed_missing_prefixes", ()))
-    bad_u = [k for k in unexpected if not k.startswith(ok_u)]; bad_m = [k for k in missing if not k.startswith(ok_m)]
-    if bad_m or bad_u:
-        raise RuntimeError(f"weights {path} do not match the model: missing={bad_m[:10]} unexpected={bad_u[:10]}")
+        state_dict = torch.load(path, map_location="cpu", weights_only=True)
+
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+
+    allowed_unexpected = tuple(
+        cfg.get("allowed_unexpected_prefixes", ("track_head.",))
+    )
+    allowed_missing = tuple(
+        cfg.get("allowed_missing_prefixes", ())
+    )
+    bad_unexpected = [
+        key for key in unexpected
+        if not key.startswith(allowed_unexpected)
+    ]
+    bad_missing = [
+        key for key in missing
+        if not key.startswith(allowed_missing)
+    ]
+
+    if bad_missing or bad_unexpected:
+        raise RuntimeError(
+            f"Checkpoint does not match the model: "
+            f"missing={bad_missing[:10]}, "
+            f"unexpected={bad_unexpected[:10]}"
+        )
+
     sha = _sha8(path)
-    logger.info(f"Loaded {path} [sha8={sha}] missing={len(missing)} unexpected={len(unexpected)} (whitelisted)")
+    logger.info(
+        f"Loaded {path} [sha8={sha}] "
+        f"missing={len(missing)} unexpected={len(unexpected)}"
+    )
+
     model.requires_grad_(bool(cfg.get("model_requires_grad", True)))
-    return model.to(device), sha
+    model.to(device)
+
+    return model, sha
 
 
 def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
@@ -203,6 +214,21 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
     """
     param_groups = []
     exclude_keys = ["aggregator.patch_embed"]
+    
+    if cfg.get("patch_embed_freeze", False):
+        for param in model.aggregator.patch_embed.parameters():
+            param.requires_grad = False
+        logger.info("patch_embed parameters are frozen.")
+    else:
+        param_groups.append({
+            "params": model.aggregator.patch_embed.parameters(),
+            "lr": cfg.get("lr_patch_embed", cfg.get("lr")),
+            "name": "patch_embed"
+        })
+        logger.info(
+            f"patch_embed lr set to "
+            f"{cfg.get('lr_patch_embed', cfg.get('lr'))}"
+        )
 
     if cfg.get("enable_camera", False):
         exclude_keys.append("camera_head")
@@ -270,9 +296,8 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
     
     opt_ids = [id(p) for pg in optimizer.param_groups for p in pg["params"]]
     grad_ids = {id(p) for p in model.parameters() if p.requires_grad}
-    assert len(opt_ids) == len(set(opt_ids)), "a parameter appears in two optimizer groups"           # [v3.4~]
+    assert len(opt_ids) == len(set(opt_ids)), "a parameter appears in two optimizer groups"
     assert set(opt_ids) == grad_ids and len(grad_ids) > 0, "optimizer groups != trainable parameter set"
-    logger.info(f"TRAINABLE {n_grad:,} / {n_all:,} ({100 * n_grad / n_all:.2f}%)  optimizer covers {n_opt:,} params in {len(opt_ids)} tensors")    
 
     logger.info(f"Optimizer created: {optimizer_type}")
     n_opt = 0
@@ -280,13 +305,15 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
         n = sum(p.numel() for p in pg["params"])
         n_opt += n
         logger.info(f"  Group {i} ({pg['name']}): lr={pg['lr']} params={n:,}")
+
     n_all = sum(p.numel() for p in model.parameters())
     n_grad = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    logger.info(f"TRAINABLE {n_grad:,} / {n_all:,} ({100 * n_grad / n_all:.2f}%)  optimizer covers {n_opt:,}")
-    assert n_grad > 0 and n_opt == n_grad, "trainable set and optimizer groups disagree"
-    
-    return optimizer
+    logger.info(
+        f"TRAINABLE {n_grad:,} / {n_all:,} "
+        f"({100 * n_grad / n_all:.2f}%)  optimizer covers {n_opt:,}"
+    )
 
+    return optimizer
 
 def build_loss_criterion(cfg: Any) -> MultitaskLoss:
     """
@@ -322,6 +349,28 @@ def build_loss_criterion(cfg: Any) -> MultitaskLoss:
     logger.info(f"  Point loss weight: {cfg.get('point_loss_weight', 1.0)}")
     # logger.info(f"  Scale loss weight: {cfg.get('scale_loss_weight', 1.0)}")
     return criterion
+
+
+def build_cosine_warmup_scheduler(
+    optimizer: torch.optim.Optimizer,
+    warmup_steps: int,
+    total_steps: int,
+    eta_min_factor: float = 0.05
+) -> LambdaLR:
+    """
+    Build a learning rate scheduler with linear warmup and cosine decay.
+    """
+    def lr_lambda(current_step: int) -> float:
+        if current_step < warmup_steps:
+            return float(current_step) / float(max(1, warmup_steps))
+
+        progress = float(current_step - warmup_steps) / float(
+            max(1, total_steps - warmup_steps)
+        )
+        cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return eta_min_factor + (1.0 - eta_min_factor) * cosine_decay
+
+    return LambdaLR(optimizer, lr_lambda)
 
 
 def _sha8(path):

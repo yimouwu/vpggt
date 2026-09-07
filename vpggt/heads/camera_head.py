@@ -21,26 +21,18 @@ class CameraHead(nn.Module):
     CameraHead predicts camera parameters from token representations using iterative refinement.
 
     It applies a series of transformer blocks (the "trunk") to dedicated camera tokens.
-    
-    Prior Residual Connection (PRC), the single addition (zero parameters):
-      * Iteration 0 runs bitwise as the base head (condition = learned empty pose token).
-        Its output is recorded (deep supervision + diagnostics) and supplies ONE
-        translation-gauge scalar per item,
-            s = sum_anchored ||t_it0|| / sum_anchored ||t_prior||     (norms only, never direction),
-        which maps the prior (normalized to mean baseline 1 inside the aggregator) into the
-        model gauge (VGGT normalization). Frames without a prior are not part of s.
-      * On frames carrying a pose prior (mask = 1) the running estimate is then REPLACED by the
-        gauge-aligned prior (the anchor); frames without a prior keep their own iteration-0
-        estimate. The result is detached exactly where the base head detaches the previous
-        estimate, so gradients flow only into the corrections.
-      * Iterations 1..K-1 run unchanged: the prior enters the OUTPUT space as an identity
-        path, y = anchor + sum_k delta_k, refined by the pretrained correction operator.
-    Invariant: use_prior_init=False, or an all-zero mask, is bitwise identical to OmniVGGT.
-    Protocol: if any frame carries a prior, frame 0 must be one of them (the prior is
-    normalized w.r.t. its first anchored frame; the head's reference frame is frame 0);
-    ZeroAggregator.inference asserts this.
-    K (num_iterations) is this head's hyper-parameter
-    forward(num_iterations=...) overrides it (evaluation-time K sweep). 
+
+    [PRC] After recording iteration 0, replace the running estimate on anchored
+    frames with the gauge-aligned prior. Remaining iterations use the original
+    refinement operator. Frames without a prior keep their iteration-0 estimate.
+
+    PRC adds no trainable parameters. With the same weights and token inputs,
+    disabling PRC or supplying an empty prior mask retains the original head
+    computation. With a prior, iteration 0 is unchanged; later outputs may differ.
+    The residual path does not guarantee that learned corrections preserve accuracy.
+
+    num_iterations is the original forward-time refinement count. K=1 returns
+    iteration 0; the anchored state affects returned outputs only when K>=2.
     """
 
     def __init__(
@@ -54,7 +46,7 @@ class CameraHead(nn.Module):
         trans_act: str = "linear",
         quat_act: str = "linear",
         fl_act: str = "relu",  # Field of view activations: ensures FOV values are positive.
-        use_prior_init: bool = False,  # PRC(prior residual connection)
+        use_prior_init: bool = False,  # [PRC]
     ):
         super().__init__()
 
@@ -101,28 +93,21 @@ class CameraHead(nn.Module):
             drop=0,
         )
 
-        # Guarantees (exact; do not overstate): PRC adds no parameters. With use_prior_init=False, or with an
-        # all-zero prior mask, the computation is identical to OmniVGGT. With a prior, iteration 0 is identical
-        # to OmniVGGT (the anchor is applied AFTER it is recorded); iterations 1..K-1 start from the anchored
-        # state, so the final output differs. The anchor is a direct prior-to-estimate path; whether the learned
-        # corrections preserve it is measured, not assumed (a correction can learn delta = -anchor + vision).
-        # K (num_iterations) is a FORWARD-time argument exactly as in OmniVGGT (default 4): the training loop
-        # passes cfg.camera_iterations, the evaluator sweeps it. K=1 returns iteration 0 only (the anchored
-        # state is never read out), so K=2 is the smallest K at which PRC touches the output.
-        self.use_prior_init = use_prior_init    # prior residual connection flags   
-        self.last_gauge_s = None          # [B,1,1] diagnostic, set whenever the anchor is applied
-        self.last_t0_norm = None          # [B]     diagnostic: iteration-0 translation norm of frame 0 
+        self.use_prior_init = use_prior_init
+        self.last_gauge_s = None  # [PRC / LOG]
+        self.last_t0_norm = None  # [PRC / LOG]
 
-    def forward(self, aggregated_tokens_list: list, num_iterations: int = 4, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
+    def forward(self, aggregated_tokens_list: list, num_iterations: int = 4,
+                prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:  # [PRC]
         """
         Forward pass to predict camera parameters.
 
         Args:
             aggregated_tokens_list (list): List of token tensors from the network;
                 the last tensor is used for prediction.
-            num_iterations (int, optional): Number of iterative refinement steps. num_iterations controls the outer refinement loop and defaults to 4.
-            prior_pose_enc (Tensor, optional): [B,S,9] normalized pose prior per frame.   # [VPGGT+ PRC]
-            prior_mask (Tensor, optional): [B,S] 1 on frames carrying a prior.            # [VPGGT+ PRC]
+            num_iterations (int, optional): Number of iterative refinement steps. Defaults to 4.
+            prior_pose_enc (Tensor, optional): Normalized prior encodings [B,S,9].  # [PRC]
+            prior_mask (Tensor, optional): Binary prior availability mask [B,S].  # [PRC]
 
         Returns:
             list: A list of predicted camera encodings (post-activation) from each iteration.
@@ -134,30 +119,39 @@ class CameraHead(nn.Module):
         pose_tokens = tokens[:, :, 0]
         pose_tokens = self.token_norm(pose_tokens)
 
-        pred_pose_enc_list = self.trunk_fn(pose_tokens, int(num_iterations), prior_pose_enc, prior_mask)
+        pred_pose_enc_list = self.trunk_fn(
+            pose_tokens, num_iterations, prior_pose_enc, prior_mask
+        )  # [PRC] No additional conversion or K policy here.
         return pred_pose_enc_list
 
-    def trunk_fn(self, pose_tokens: torch.Tensor, num_iterations: int, prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:
+    def trunk_fn(self, pose_tokens: torch.Tensor, num_iterations: int,
+                 prior_pose_enc: torch.Tensor = None, prior_mask: torch.Tensor = None) -> list:  # [PRC]
         """
         Iteratively refine camera pose predictions.
-        
+
         Args:
-            pose_tokens (torch.Tensor): Normalized camera tokens with shape [B, 1, C].
+            pose_tokens (torch.Tensor): Normalized camera tokens with shape [B, S, C].
             num_iterations (int): Number of refinement iterations.
 
         Returns:
             list: List of activated camera encodings from each iteration.
         """
-        B, S, C = pose_tokens.shape  # pose_tokens has shape [B, S, C].
+        B, S, C = pose_tokens.shape
         pred_pose_enc = None
         pred_pose_enc_list = []
-        
-        anchor_on = (self.use_prior_init and prior_pose_enc is not None
-                     and prior_mask is not None and bool(prior_mask.any()))
+
+        # [PRC / LOG] begin
+        anchor_on = (
+            self.use_prior_init
+            and prior_pose_enc is not None
+            and prior_mask is not None
+            and bool(prior_mask.any())
+        )
         self.last_gauge_s = None
         self.last_t0_norm = None
+        # [PRC / LOG] end
 
-        for it in range(num_iterations):
+        for it in range(num_iterations):  # [PRC] Iteration index identifies the base swap.
             # Use a learned empty pose for the first iteration.
             if pred_pose_enc is None:
                 module_input = self.embed_pose(self.empty_pose_tokens.expand(B, S, -1))
@@ -190,23 +184,34 @@ class CameraHead(nn.Module):
                 fl_act=self.fl_act,
             )
             pred_pose_enc_list.append(activated_pose)
-            
+
+            # [PRC] Apply the anchor after iteration 0 has been recorded.
             if anchor_on and it == 0:
-                pred_pose_enc = self._prior_residual_connection(pred_pose_enc, prior_pose_enc, prior_mask)
+                pred_pose_enc = self._prior_residual_connection(
+                    pred_pose_enc, prior_pose_enc, prior_mask
+                )
 
         return pred_pose_enc_list
-    
-    def _prior_residual_connection(self, pred: torch.Tensor, prior: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        m = mask.to(pred.dtype).unsqueeze(-1)                                        # [B,S,1]
+
+    # [PRC] begin
+    def _prior_residual_connection(self, pred: torch.Tensor, prior: torch.Tensor,
+                                   mask: torch.Tensor) -> torch.Tensor:
+        """Use the original PRC norm-ratio gauge alignment on anchored frames."""
+        m = mask.to(pred.dtype).unsqueeze(-1)
         prior = prior.to(pred.dtype)
-        mg = m.clone(); mg[:, 0] = 0.0                                               # gauge ratio over anchored frames >= 1
-        num = (pred[..., :3].norm(dim=-1, keepdim=True) * mg).sum(dim=1, keepdim=True)
-        den = (prior[..., :3].norm(dim=-1, keepdim=True) * mg).sum(dim=1, keepdim=True)
-        s = torch.where(den > 1e-4, num / den.clamp(min=1e-6), torch.ones_like(num))   # [B,1,1]; heuristic, logged
-        anchor = torch.cat([s * prior[..., :3], prior[..., 3:]], dim=-1)             # norms only; R, FoV untouched
+
+        # Original PRC formula: all anchored frames participate.
+        num = (pred[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
+        den = (prior[..., :3].norm(dim=-1, keepdim=True) * m).sum(dim=1, keepdim=True)
+        s = torch.where(den > 1e-4, num / den.clamp(min=1e-6), torch.ones_like(num))
+
+        anchor = torch.cat([s * prior[..., :3], prior[..., 3:]], dim=-1)
+
         self.last_gauge_s = s.detach()
         self.last_t0_norm = pred[:, 0, :3].norm(dim=-1).detach()
+
         return (m * anchor + (1.0 - m) * pred).detach()
+    # [PRC] end
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
