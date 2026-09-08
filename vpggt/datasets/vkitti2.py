@@ -1,4 +1,7 @@
 #   Virtual KITTI 2 (vehicular). Depth png uint16 cm. Offline prior: odometric_wheel @ 10 fps.
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from vpggt.datasets.embodied import EmbodiedScenes, build_cache_or_viz
 
 

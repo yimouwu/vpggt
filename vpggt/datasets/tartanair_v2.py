@@ -1,4 +1,7 @@
 #   TartanAir-V2 (EVAL ONLY; never trained on). Prior comes from the shipped IMU (imu_dr.py).
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from vpggt.datasets.embodied import EmbodiedScenes, build_cache_or_viz
 
 

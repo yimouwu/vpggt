@@ -1,4 +1,7 @@
 #   C3VD (endoscopic). FOV mask == depth>0. Offline prior: em_tracker (i.i.d., idealized) @ 30 fps.
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
 from vpggt.datasets.embodied import EmbodiedScenes, build_cache_or_viz
 
 
