@@ -1,3 +1,22 @@
-exec(open("configs/_abl_common.py").read())
-exp_name = "smoke-C2"; use_prior_init = True
-max_steps = 30; num_save_log = 5; save_each_epoch = False; checkpointing_steps = 10 ** 9; wandb = False
+# ======================================================
+# C2 Smoke Test
+# ======================================================
+
+exec(open("configs/abl_C2_prc_full.py").read())
+
+# == Experiment Configuration ==
+exp_name = "smoke-C2"
+
+# == Training Configuration ==
+max_steps = 30
+save_each_epoch = False
+save_final_checkpoint = False
+checkpointing_steps = 10 ** 9
+
+# == Logging Configuration ==
+wandb = False
+num_save_log = 5
+
+# == Visualization Configuration ==
+save_glb_visualization = True
+num_save_visual = 30

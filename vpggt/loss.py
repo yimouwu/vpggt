@@ -305,6 +305,7 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
         loss_reg: Regular L2 loss
     """
     bb, ss, hh, ww, nc = pred.shape
+    gradient_loss_fn = gradient_loss_fn or ""
 
     # Compute L2 distance between predicted and ground truth points
     loss_reg = torch.norm(gt[mask] - pred[mask], dim=-1)

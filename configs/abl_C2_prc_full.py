@@ -1,8 +1,11 @@
-# ══ C2: PRC on top of OmniVGGT injection, FULL training (backbone unfrozen, all heads).
-#    The main hypothesis: the anchor + a backbone that learns to encode prior
-#    presence/consistency under the noisy formulation.
-#    Pre-registered: imu >= 79 AND gt >= 92 AND V2-none in 54.4 +/- 1.
-#    launch: bash vpggt/scripts/run_abl.sh C2
+# ======================================================
+# C2: Noisy-Prior Training with PRC
+# ======================================================
+
 exec(open("configs/_abl_common.py").read())
+
+# == Experiment Configuration ==
 exp_name = "abl-C2-prc-full"
+
+# == Architecture Configuration ==
 use_prior_init = True

@@ -251,7 +251,7 @@ class Aggregator(nn.Module):
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
 
-        if self.patch_start_idx > 0:
+        if pos is not None and self.patch_start_idx > 0:  # [FIX] # if self.patch_start_idx > 0:
             pos = pos + 1
             pos_special = torch.zeros(B * S, self.patch_start_idx, 2).to(images.device).to(pos.dtype)
             pos = torch.cat([pos_special, pos], dim=1)

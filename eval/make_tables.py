@@ -29,8 +29,24 @@ def load(bench, protocol):
             except json.JSONDecodeError: continue
             if r.get("protocol") != protocol: skipped += 1; continue
             k = ident(r)
-            if k in recs and recs[k]["metrics"] != r["metrics"]: dups.append((k[1], k[2], k[5], k[-1], recs[k]["ts"], r["ts"]))
-            if k not in recs or r["ts"] >= recs[k]["ts"]: recs[k] = r
+
+            if k in recs:
+                old_metrics = json.dumps(
+                    recs[k]["metrics"], sort_keys=True
+                )
+                new_metrics = json.dumps(
+                    r["metrics"], sort_keys=True
+                )
+                if old_metrics != new_metrics:
+                    raise RuntimeError(
+                        f"Conflicting repeated evaluation: "
+                        f"arch={r['arch']}, checkpoint={r['ckpt_sha8']}, "
+                        f"data={r['data']['name']}, row={r['row']}. "
+                        "Keep the runs in separate directories and select explicitly."
+                    )
+                continue
+
+            recs[k] = r
     return list(recs.values()), dups, skipped
 
 def write_csv(path, header, rows):
@@ -66,7 +82,29 @@ def main():
                 r.get("train_K"), cond(r), r["prior"]["ratio"], r["prior"]["depth_ratio"], r["row"], r["data"]["n_used"], r["tag"], r.get("eval_id")]
                + [r["metrics"].get(m, float("nan")) for m in M] for r in recs])
 
-    idx = {(r["arch"], r["data"]["name"], r["data"]["frames"], r["data"]["stride"], r["K"], cond(r), r["prior"]["ratio"], r["prior"]["depth_ratio"], r["row"]): r["metrics"] for r in recs}
+    # [FIX] Do not silently overwrite experiments that share a display key.
+    idx = {}
+    for r in recs:
+        table_key = (
+            r["arch"],
+            r["data"]["name"],
+            r["data"]["frames"],
+            r["data"]["stride"],
+            r["K"],
+            cond(r),
+            r["prior"]["ratio"],
+            r["prior"]["depth_ratio"],
+            r["row"],
+        )
+
+        if table_key in idx:
+            raise RuntimeError(
+                f"Ambiguous table entry: {table_key}. "
+                "Use a benchmark directory containing the intended "
+                "checkpoint, seed and evaluation configuration only."
+            )
+
+        idx[table_key] = r["metrics"]
 
     def val(arch, c, met="RTA5", ratio=1.0, row="final", data=None, f=None, s=None, K=None, dr=0.0):
         m = idx.get((arch, data or a.data, f or a.frames, s or a.stride, K or a.K, c, 0.0 if c == "none" else ratio, dr, row))
@@ -145,8 +183,24 @@ def main():
                     sel = [m for m in ((idx.get((arch, e, a.frames, a.stride, a.K, c, 0.0 if c == "none" else 1.0, 0.0, "final")) or {}) for e in ref if stratum[e] == st)
                            if m and np.isfinite(m.get("RTA5", np.nan))]
                     if not sel: continue
+                    # [FIX] Rotation and translation have different valid-pair counts.
                     w = np.array([m["n_pairs_T"] for m in sel], float)
-                    pooled = {k: float((np.array([m[k] for m in sel]) * w).sum() / w.sum()) for k in ("RTA2", "RTA5", "RRA5", "AUC30")}
+
+                    pooled = {}
+                    for metric in ("RTA2", "RTA5", "RRA5", "AUC30"):
+                        count_key = (
+                            "n_pairs_R" if metric.startswith("RRA")
+                            else "n_pairs_T"
+                        )
+                        valid = [
+                            m for m in sel
+                            if np.isfinite(m[metric]) and m[count_key] > 0
+                        ]
+                        count = sum(m[count_key] for m in valid)
+                        pooled[metric] = (
+                            sum(m[metric] * m[count_key] for m in valid) / count
+                            if count > 0 else float("nan")
+                        )
                     out.append([arch, c, st, len(sel), int(w.sum()), f"{pooled['RTA2']:.2f}", f"{pooled['RTA5']:.2f}", f"{pooled['RRA5']:.2f}", f"{pooled['AUC30']:.2f}"])
         write_csv(os.path.join(a.out, "strata.csv"), ["arch", "cond", "stratum", "n_env", "n_pairs_T", "RTA2", "RTA5", "RRA5", "AUC30"], out)
     print("->", a.out, "| pins:", pins)

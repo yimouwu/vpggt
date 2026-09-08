@@ -136,7 +136,6 @@ class ZeroAggregator(Aggregator):
     
     def select_camera_prior(self, S, cam_drop_prob=0.1, rng=None):
         rng = rng if rng is not None else np.random.default_rng()
-        rng = rng or np.random.default_rng()
 
         if rng.random() < cam_drop_prob:
             return []
@@ -152,7 +151,6 @@ class ZeroAggregator(Aggregator):
     
     def select_depth_prior(self, S, depth_drop_prob=0.1, rng=None):
         rng = rng if rng is not None else np.random.default_rng()
-        rng = rng or np.random.default_rng()
 
         if rng.random() < depth_drop_prob:
             return []
@@ -265,7 +263,7 @@ class ZeroAggregator(Aggregator):
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
 
-        if self.patch_start_idx > 0:
+        if pos is not None and self.patch_start_idx > 0:  # [FIX] # if self.patch_start_idx > 0:
             # do not use position embedding for special tokens (camera and register tokens)
             # so set pos to 0 for the special tokens
             pos = pos + 1
@@ -404,7 +402,7 @@ class ZeroAggregator(Aggregator):
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
 
-        if self.patch_start_idx > 0:
+        if pos is not None and self.patch_start_idx > 0:  # [FIX]  # if self.patch_start_idx > 0:
             # do not use position embedding for special tokens (camera and register tokens)
             # so set pos to 0 for the special tokens
             pos = pos + 1
@@ -462,7 +460,7 @@ class ZeroAggregator(Aggregator):
         if tokens.shape != (B * S, P, C):
             tokens = tokens.view(B, S, P, C).view(B * S, P, C)
 
-        if pos is not None and self.patch_start_idx > 0:  # if pos is not None and pos.shape != (B * S, P, 2):
+        if pos is not None and pos.shape != (B * S, P, 2):  # Restore the original shape condition.
             pos = pos.view(B, S, P, 2).view(B * S, P, 2)
 
         intermediates = []

@@ -102,6 +102,10 @@ def scene_key(scene):                      # stable identity: the physical direc
 # ───────────────────────────────────────────── metrics
 def pairwise_errors(c2w_gt, c2w_est):
     """rot [P] deg; tra [P] deg (NaN when the GT pair has no baseline); pairs [P,2] (i<j)."""
+    # [FIX] Non-finite predictions are failures, not unscorable GT pairs.
+    if not np.isfinite(c2w_gt).all() or not np.isfinite(c2w_est).all():
+        raise ValueError("Non-finite poses passed to pairwise_errors")
+
     rot, tra, pairs = [], [], []
     S = len(c2w_gt)
     for i in range(S):
@@ -111,8 +115,19 @@ def pairwise_errors(c2w_gt, c2w_est):
             ta = c2w_gt[i][:3, :3].T @ (c2w_gt[j][:3, 3] - c2w_gt[i][:3, 3])
             tb = c2w_est[i][:3, :3].T @ (c2w_est[j][:3, 3] - c2w_est[i][:3, 3])
             na, nb = np.linalg.norm(ta), np.linalg.norm(tb)
-            tra.append(float("nan") if na < EPS_T else (90.0 if nb < EPS_T else
-                       np.degrees(np.arccos(np.clip(np.dot(ta / na, tb / nb), -1.0, 1.0)))))
+            # [FIX] GT uses a metric validity threshold; prediction has an arbitrary gauge.
+            if na < EPS_T:
+                tra.append(float("nan"))
+            elif nb == 0.0:
+                tra.append(90.0)
+            else:
+                tra.append(
+                    np.degrees(
+                        np.arccos(
+                            np.clip(np.dot(ta / na, tb / nb), -1.0, 1.0)
+                        )
+                    )
+                )
             pairs.append((i, j))
     return np.asarray(rot), np.asarray(tra), np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
@@ -192,7 +207,12 @@ def agg(b, S, mask_name=None):
             v = [x for x in b[src] if np.isfinite(x)]; row[key] = float(np.mean(v)) if v else float("nan")
     return row
 
-def _jsonable(arr): return [None if not np.isfinite(x) else round(float(x), 3) for x in arr]
+def _jsonable(arr):
+    # [FIX] Preserve precision; round only for display.
+    return [
+        None if not np.isfinite(x) else float(x)
+        for x in arr
+    ]
 
 
 # ───────────────────────────────────────────── main
@@ -200,7 +220,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True); ap.add_argument("--ckpt", default=BASE); ap.add_argument("--base_ckpt", default=BASE)
     ap.add_argument("--tag", default=""); ap.add_argument("--out_dir", default="outputs/bench/adhoc")
-    ap.add_argument("--use_prior_init", action="store_true"); ap.add_argument("--num_iterations", type=int, default=4)
+    ap.add_argument("--use_prior_init", action="store_true"); ap.add_argument("--num_iterations", type=int, default=None)
     ap.add_argument("--allow_flag_mismatch", action="store_true")
     ap.add_argument("--allow_missing", action="store_true", help="tolerate missing keys (pure-vision VGGT-1B base; none rows only)")
     ap.add_argument("--data_root", required=True); ap.add_argument("--data_name", default=None)
@@ -213,8 +233,25 @@ def main():
     ap.add_argument("--ratios", default="1.0"); ap.add_argument("--depth_ratio", type=float, default=0.0)
     ap.add_argument("--eval_depth", action="store_true"); ap.add_argument("--z_far", type=float, default=0.0)
     ap.add_argument("--dump_iters", action="store_true"); ap.add_argument("--no_copy_row", action="store_true")
+    ap.add_argument("--save_glb", action="store_true")
+    ap.add_argument("--visual_scenes", type=int, default=1,
+                    help="Number of valid scenes to visualize; -1 means all")
+    ap.add_argument("--wandb", action="store_true")
+    ap.add_argument("--wandb_entity", default="vpggt")
+    ap.add_argument("--wandb_project", default="vpggt")
     args = ap.parse_args()
-    assert args.num_iterations >= 1
+
+    # [K] Normal evaluation uses the checkpoint's training configuration.
+    checkpoint_meta = find_run_meta(args.ckpt)
+    checkpoint_K = checkpoint_meta.get("flags", {}).get("camera_iterations", 4)
+
+    if args.num_iterations is None:
+        args.num_iterations = checkpoint_K
+    elif args.num_iterations != checkpoint_K and not args.allow_flag_mismatch:
+        raise SystemExit(
+            "Evaluation K differs from training K. "
+            "Use --allow_flag_mismatch only for an explicit diagnostic."
+        )
     data_name = args.data_name or os.path.basename(os.path.normpath(args.data_root))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     eval_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{git_rev()}-{os.getpid()}"
@@ -225,7 +262,7 @@ def main():
     sd = load_any(args.base_ckpt)
     if os.path.abspath(args.ckpt) != os.path.abspath(args.base_ckpt):
         sd.update(load_any(args.ckpt))                                  # candidate keys win; depth head from base if absent
-    meta = find_run_meta(args.ckpt); problems = []
+    meta = checkpoint_meta; problems = []
     tf = meta.get("flags", {}).get("use_prior_init")
     if tf is not None and bool(tf) != args.use_prior_init:
         problems.append(f"trained with use_prior_init={tf} but evaluating with {args.use_prior_init}")
@@ -247,13 +284,15 @@ def main():
     partial = [r for r in ratios if 0.0 < r < 1.0]
     res = {r: new_bucket() for r in ratios}; res["prior"] = new_bucket(); res_copy = {r: new_bucket() for r in partial}
     it_res, it_mag, gauge_s, t0_norm, n_used, windows = {}, {}, [], [], 0, []
+    glb_files = []  # [VIS]
     amp = torch.amp.autocast("cuda", dtype=torch.bfloat16) if (args.amp and device == "cuda") else torch.amp.autocast("cuda", enabled=False)
     S = args.frames
 
     for si, scene in enumerate(scenes):
         frames, c2w_gt, K, ids = load_scene(scene)
         n, span = len(frames), (S - 1) * args.stride + 1
-        if n < span + 1: continue
+        if n < span:
+            continue  # [FIX] Exactly one full window is also valid.
         key = scene_key(scene)
         rng = np.random.default_rng([args.seed, key]); noise_rng = np.random.default_rng([args.seed, key, 1])
         start = int(rng.integers(0, n - span + 1)); idx = start + np.arange(S) * args.stride
@@ -308,6 +347,38 @@ def main():
                 pred = model.inference(images=images, extrinsics=extr, intrinsics=intr, depth=dz, mask=mz,
                                        depth_prior_index=dep_idx, camera_prior_index=cam_idx, num_iterations=args.num_iterations)
             c2w_pred = to_c2w(pred["pose_enc"])
+            # [VIS] begin: export actual model predictions, not GT-depth-assisted reconstructions.
+            if args.save_glb and (
+                args.visual_scenes < 0 or n_used < args.visual_scenes
+            ):
+                from vpggt.utils.misc import select_first_batch
+                from visual_util import get_world_points_from_depth, predictions_to_glb
+
+                glb_dir = os.path.join(args.out_dir, "glb", eval_id)
+                os.makedirs(glb_dir, exist_ok=True)
+
+                glb_path = os.path.join(
+                    glb_dir,
+                    f"scene-{key}_start-{start}_ratio-{r:.3f}.glb",
+                )
+
+                pred_0 = select_first_batch(pred)
+                get_world_points_from_depth(pred_0)
+                glb = predictions_to_glb(
+                    pred_0,
+                    conf_thres=0.0,
+                    filter_by_frames="All",
+                    mask_white_bg=False,
+                    show_cam=True,
+                    mask_sky=False,
+                    target_dir=glb_dir,
+                    prediction_mode="Predicted Depth",
+                )
+                glb.export(file_obj=glb_path)
+                glb_files.append(glb_path)
+
+                del glb, pred_0
+            # [VIS] end
             rot, tra, pairs = pairwise_errors(c2w_gt[idx], c2w_pred)
             b = res[r]; b["rot"].append(rot); b["tra"].append(tra); b["pairs"].append(pairs); b["cam"].append(np.asarray(cam_idx))
             b["ate"].append(ate_rmse(c2w_pred, c2w_gt[idx]))
@@ -397,6 +468,88 @@ def main():
     with open(stem + ".windows.jsonl", "a") as f:
         for w in windows: f.write(json.dumps(w, default=str) + "\n")
     print(f"[out] {stem}.txt / .jsonl / .windows.jsonl (+{len(records)} rows, {len(windows)} windows)")
+    
+    # [LOG / VIS] begin
+    if args.wandb:
+        import wandb
+
+        state_path = os.path.join(
+            os.path.dirname(os.path.abspath(args.ckpt)),
+            "train_state.json",
+        )
+        checkpoint_step = 0
+        if os.path.isfile(state_path):
+            with open(state_path, "r") as f:
+                checkpoint_step = json.load(f).get("global_step", 0)
+
+        training_run_id = meta.get("wandb_run_id")
+        evaluation_run_id = (
+            f"{training_run_id}-eval"
+            if training_run_id else f"eval-{args.arch}-{ck_sha}"
+        )
+
+        run = wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            id=evaluation_run_id,
+            resume="allow",
+            name=f"{meta.get('exp_name', args.arch)}-eval",
+            job_type="eval",
+        )
+        run.define_metric("checkpoint_step")
+        run.define_metric("eval/*", step_metric="checkpoint_step")
+
+        condition = args.prior
+        if args.prior == "noisy":
+            condition += f"-{args.profile}-level{args.level:g}"
+        elif args.prior == "imu":
+            condition += f"-{args.spec}"
+
+        prefix = (
+            f"{data_name}/f{S}s{args.stride}/K{args.num_iterations}/"
+            f"seed{args.seed}/{condition}/depth{args.depth_ratio:g}"
+        )
+
+        values = {"checkpoint_step": checkpoint_step}
+        for record in records:
+            row_prefix = (
+                f"eval/{prefix}/{record['row']}/"
+                f"ratio{record['prior']['ratio']:g}"
+            )
+            for name, value in record["metrics"].items():
+                if isinstance(value, (int, float, np.integer, np.floating)):
+                    if np.isfinite(value):
+                        values[f"{row_prefix}/{name}"] = float(value)
+
+        run.log(values)
+
+        artifact = wandb.Artifact(
+            f"evaluation-{eval_id}",
+            type="evaluation",
+            metadata={
+                "checkpoint_sha8": ck_sha,
+                "checkpoint_step": checkpoint_step,
+                "protocol": PROTOCOL,
+                "arguments": vars(args),
+            },
+        )
+        artifact.add_file(stem + ".txt")
+        artifact.add_file(stem + ".jsonl")
+        artifact.add_file(stem + ".windows.jsonl")
+
+        for path in glb_files:
+            artifact.add_file(
+                path,
+                name=os.path.join("glb", os.path.basename(path)),
+            )
+            run.log({
+                "checkpoint_step": checkpoint_step,
+                f"eval_media/{prefix}": wandb.Object3D(path),
+            })
+
+        run.log_artifact(artifact)
+        run.finish()
+    # [LOG / VIS] end
 
 
 if __name__ == "__main__":
