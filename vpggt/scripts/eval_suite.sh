@@ -1,132 +1,321 @@
 #!/usr/bin/env bash
-# usage: [QUICK=1] [NONE_ONLY=1] [TAG=..] [BASE=..] bash vpggt/scripts/eval_suite.sh <ARCH> <CKPT> "<FLAGS>" [OUT_DIR]
-#   NONE_ONLY=1: pure-vision bases (VGGT-1B): prior rows would inject untrained modules (depth_patch_embed is not zero-init)
-set -euo pipefail; cd "$(dirname "$0")/../.."
-ARCH=$1; CKPT=$2; FLAGS=${3:-}; OUT=${4:-outputs/bench/abl}
-BASE=${BASE:-checkpoints/OmniVGGT.safetensors}; V2=datasets/processed/tartanair_v2
+# Usage:
+#   EVAL_PART=core bash vpggt/scripts/eval_suite.sh ARCH CKPT "FLAGS" [OUT]
+#
+# EVAL_PART:
+#   main   : Table-1-style matrix, including noisy level 1
+#   robust : extra noise levels + IMU diagnostics
+#            (level 1 reference is reused from main)
+#   core   : main + robust
+#   stress : window-length/stride diagnostics
+#   all    : core + stress
+#
+# RUN_TEST=0: evaluate manifest rows with role=dev
+# RUN_TEST=1: evaluate manifest rows with role=final only
+#
+# NONE_ONLY=1: vision-only model; no auxiliary-input rows.
+# AMP=0/1 applies the same precision policy to every window condition.
 
-# [LOG / VIS] Options shared by every evaluator invocation.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+if (( $# < 2 )); then
+    echo "Usage: $0 ARCH CKPT [FLAGS] [OUT]" >&2
+    exit 2
+fi
+
+ARCH=$1
+CKPT=$2
+FLAGS=${3:-}
+OUT=${4:-outputs/bench/abl}
+
+BASE=${BASE:-checkpoints/OmniVGGT.safetensors}
+MANIFEST=${EVAL_MANIFEST:-configs/eval_stage1_domains.txt}
+PART=${EVAL_PART:-core}
+NONE_ONLY=${NONE_ONLY:-0}
+AMP=${AMP:-0}
+
+# Compatibility with an explicitly supplied old QUICK=1.
+if [[ "${QUICK:-0}" == "1" && -z "${EVAL_PART+x}" ]]; then
+    PART=main
+    echo "QUICK=1 is treated as EVAL_PART=main."
+fi
+
+case "$PART" in
+    main|robust|core|stress|all) ;;
+    *)
+        echo "Invalid EVAL_PART=$PART" >&2
+        exit 2
+        ;;
+esac
+
+case "${RUN_TEST:-0}" in
+    0) SCOPE=dev ;;
+    1) SCOPE=final ;;
+    *)
+        echo "RUN_TEST must be 0 or 1." >&2
+        exit 2
+        ;;
+esac
+
+case "$NONE_ONLY" in
+    0|1) ;;
+    *) echo "NONE_ONLY must be 0 or 1." >&2; exit 2 ;;
+esac
+
+[[ -f "$CKPT" ]] || {
+    echo "Missing checkpoint: $CKPT" >&2
+    exit 1
+}
+[[ -f "$BASE" ]] || {
+    echo "Missing base checkpoint: $BASE" >&2
+    exit 1
+}
+[[ -f "$MANIFEST" ]] || {
+    echo "Missing evaluation manifest: $MANIFEST" >&2
+    exit 1
+}
+
 EXTRA_FLAGS=()
-read -r -a EXTRA_FLAGS <<< "$FLAGS"
+if [[ -n "$FLAGS" ]]; then
+    read -r -a EXTRA_FLAGS <<< "$FLAGS"
+fi
 
 MEDIA_FLAGS=()
-if [ "${WANDB_EVAL:-0}" = "1" ]; then
+if [[ "${WANDB_EVAL:-0}" == "1" ]]; then
     MEDIA_FLAGS+=(--wandb)
 fi
-if [ "${SAVE_GLB:-0}" = "1" ]; then
+if [[ "${SAVE_GLB:-0}" == "1" ]]; then
     MEDIA_FLAGS+=(--save_glb --visual_scenes "${VIS_SCENES:-1}")
 fi
 
+PRECISION_FLAGS=()
+case "$AMP" in
+    0) ;;
+    1) PRECISION_FLAGS+=(--amp) ;;
+    *) echo "AMP must be 0 or 1." >&2; exit 2 ;;
+esac
+
+mkdir -p "$OUT"
+COMMAND_LOG="$OUT/commands-${ARCH}-${SCOPE}-${PART}.log"
+
 run() {
-    python -u eval/eval_prior_pose.py \
-        --arch "$ARCH" \
-        --ckpt "$CKPT" \
-        --base_ckpt "$BASE" \
-        --out_dir "$OUT" \
-        --tag "${TAG:-}" \
-        --frames 10 \
-        --stride 3 \
-        --fps 10 \
-        --seed 4242 \
-        --max_scenes "${MAX_SCENES:-100}" \
-        --z_far 500 \
-        --depth_ratio 0 \
-        "${EXTRA_FLAGS[@]}" \
-        "${MEDIA_FLAGS[@]}" \
+    local -a cmd=(
+        python -u eval/eval_prior_pose.py
+        --arch "$ARCH"
+        --ckpt "$CKPT"
+        --base_ckpt "$BASE"
+        --out_dir "$OUT"
+        --tag "${TAG:-}"
+        --data_root "$DROOT"
+        --data_name "$NAME"
+        --frames 10
+        --stride 3
+        --fps "$FPS"
+        --seed 4242
+        --max_scenes "$LIMIT"
+        --z_far "$ZF"
+        --depth_ratio 0
+        --eval_depth
+        --dump_iters
+        --windows_per_scene "${WINDOWS_PER_SCENE:-10}"
+        --split_role "$SCOPE"
+        "${DEPTH_FORMAT_FLAGS[@]}"
+        "${EXTRA_FLAGS[@]}"
+        "${PRECISION_FLAGS[@]}"
+        "${MEDIA_FLAGS[@]}"
         "$@"
+    )
+
+    {
+        printf 'CMD '
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+    } | tee -a "$COMMAND_LOG"
+
+    "${cmd[@]}"
 }
 
+main_table() {
+    echo "── $NAME: main table"
 
-stress() {
-    local -a common_args=("$@")
+    # --prior none must produce an empty camera-prior index.
+    # A single ratio argument avoids duplicate none invocations.
+    run --prior none --ratios 1.0
+
+    if [[ "$NONE_ONLY" == "1" ]]; then
+        return
+    fi
+
+    # Supplied depth only.
+    for DR in 0.3 0.5 0.7 1.0; do
+        run --prior none --ratios 1.0 --depth_ratio "$DR"
+    done
+
+    # Camera intrinsics and poses use the same availability indices.
+    run --prior gt \
+        --ratios 0.3,0.5,0.7,1.0
+
+    # Only camera poses are corrupted.
+    run --prior noisy \
+        --profile "$PROFILE" \
+        --level 1.0 \
+        --ratios 0.3,0.5,0.7,1.0
+
+    # Full depth + full camera information.
+    run --prior gt \
+        --ratios 1.0 \
+        --depth_ratio 1.0
+
+    run --prior noisy \
+        --profile "$PROFILE" \
+        --level 1.0 \
+        --ratios 1.0 \
+        --depth_ratio 1.0
+}
+
+robustness_table() {
+    if [[ "$NONE_ONLY" == "1" ]]; then
+        echo "── $NAME: reuse VGGT none reference from main."
+        return
+    fi
+
+    echo "── $NAME: noise severity"
+
+    # Level 1.0 is already present in main_table; do not duplicate it.
+    for LEVEL in 0.5 2.0 4.0; do
+        run --prior noisy \
+            --profile "$PROFILE" \
+            --level "$LEVEL" \
+            --ratios 1.0
+    done
+
+    if [[ "$HAS_IMU" == "1" ]]; then
+        echo "── $NAME: IMU-derived priors"
+
+        run --prior imu \
+            --spec clean \
+            --ratios 1.0
+
+        run --prior imu \
+            --spec mems_consumer \
+            --ratios 0.3,0.5,0.7,1.0
+    fi
+}
+
+stress_table() {
     local fs frames stride
-    local -a amp_args
+
+    echo "── $NAME: stress windows"
 
     for fs in "2 3" "10 1" "10 5" "24 3" "24 5"; do
         read -r frames stride <<< "$fs"
 
-        amp_args=()
-        if (( frames >= 24 )); then
-            amp_args=(--amp)
+        run --frames "$frames" --stride "$stride" \
+            --prior none --ratios 1.0
+
+        if [[ "$NONE_ONLY" == "1" ]]; then
+            continue
         fi
 
-        run \
-            --frames "$frames" \
-            --stride "$stride" \
-            "${amp_args[@]}" \
-            "${common_args[@]}"
+        run --frames "$frames" --stride "$stride" \
+            --prior gt --ratios 1.0
+
+        run --frames "$frames" --stride "$stride" \
+            --prior noisy \
+            --profile "$PROFILE" \
+            --level 1.0 \
+            --ratios 1.0
+
+        if [[ "$HAS_IMU" == "1" ]]; then
+            run --frames "$frames" --stride "$stride" \
+                --prior imu \
+                --spec mems_consumer \
+                --ratios 1.0
+        fi
     done
 }
 
-perenv() { for E in $V2/*/; do for D in Easy Hard; do R=$E$D; [ -d "$R" ] || continue; run --data_root $R --data_name "v2-$(basename $E)-$D" "$@"; done; done; }
+USED=0
 
+while read -r ROLE NAME DROOT PROFILE FPS ZF HAS_IMU EXTRA; do
+    [[ -z "${ROLE:-}" || "$ROLE" == \#* ]] && continue
 
-if [ "${NONE_ONLY:-0}" = "1" ]; then
-  run --data_root "$V2" --data_name v2 --prior none --eval_depth --z_far 500 --dump_iters
+    case "$ROLE" in
+        dev|final) ;;
+        *)
+            echo "Invalid role in manifest: $ROLE" >&2
+            exit 2
+            ;;
+    esac
 
-  if [ "${QUICK:-0}" = "1" ]; then
-    echo "QUICK vision-only evaluation done"
-    exit 0
-  fi
+    [[ "$ROLE" == "$SCOPE" ]] || continue
 
-  stress --data_root "$V2" --data_name v2 --prior none
-  perenv --prior none
-  exit 0
+    if [[ -n "${EXTRA:-}" || -z "${HAS_IMU:-}" || -z "${PNG_DIV:-}" ]]; then
+        echo "Malformed manifest row for ${NAME:-unknown}" >&2
+        exit 2
+    fi
+
+    case "$HAS_IMU" in
+        0|1) ;;
+        *) echo "Invalid has_imu for $NAME" >&2; exit 2 ;;
+    esac
+
+    [[ -d "$DROOT" ]] || {
+        echo "Missing evaluation root: $DROOT" >&2
+        exit 1
+    }
+
+    # Count available leaf sequences, following split symlinks.
+    AVAILABLE=$(
+        python - "$DROOT" <<'PY'
+import os
+import sys
+
+root = sys.argv[1]
+count = 0
+for _, _, files in os.walk(root, followlinks=True):
+    if any(name.endswith("_cam.npz") for name in files):
+        count += 1
+print(count)
+PY
+    )
+
+    if (( AVAILABLE == 0 )); then
+        echo "No camera sequences under $DROOT" >&2
+        exit 1
+    fi
+
+    LIMIT=${MAX_SCENES:-$AVAILABLE}
+    if [[ ! "$LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+        echo "MAX_SCENES must be a positive integer." >&2
+        exit 2
+    fi
+
+    DEPTH_FORMAT_FLAGS=()
+    if [[ "$PNG_DIV" != "-" ]]; then
+        DEPTH_FORMAT_FLAGS=(--png_depth_divisor "$PNG_DIV")
+    fi
+
+    USED=$((USED + 1))
+    echo "== role=$ROLE dataset=$NAME available=$AVAILABLE max_scenes=$LIMIT AMP=$AMP"
+
+    case "$PART" in
+        main|core|all) main_table ;;
+    esac
+
+    case "$PART" in
+        robust|core|all) robustness_table ;;
+    esac
+
+    case "$PART" in
+        stress|all) stress_table ;;
+    esac
+done < "$MANIFEST"
+
+if (( USED == 0 )); then
+    echo "No $SCOPE datasets in $MANIFEST; nothing evaluated." >&2
+    exit 1
 fi
 
-echo "── A. V2 core window (10,3)"
-run --data_root $V2 --data_name v2 --prior none --eval_depth --z_far 500 --dump_iters
-run --data_root $V2 --data_name v2 --prior gt  --ratios 0.3,0.5,0.7,1.0 --eval_depth --z_far 500 --dump_iters
-run --data_root $V2 --data_name v2 --prior imu --spec mems_consumer --ratios 0.3,0.5,0.7,1.0 --eval_depth --z_far 500 --dump_iters
-run --data_root $V2 --data_name v2 --prior imu --spec clean --ratios 1.0 --dump_iters
-for L in 0.5 1.0 2.0 4.0; do run --data_root $V2 --data_name v2 --prior noisy --profile inertial_consumer --level $L --ratios 1.0 --dump_iters; done
-run --data_root $V2 --data_name v2 --prior noisy --profile inertial_consumer --level 1.0 --ratios 0.3,0.5,0.7
-[ "${QUICK:-0}" = "1" ] && { echo "QUICK done"; exit 0; }
-
-# [K] Disabled by default: normal evaluation keeps the training K.
-if [ "${K_SWEEP:-0}" = "1" ]; then
-    echo "── B. Diagnostic K sweep"
-
-    for K in 1 2 3; do
-        run --data_root "$V2" --data_name v2 \
-            --num_iterations "$K" --allow_flag_mismatch \
-            --prior gt --ratios 1.0
-
-        run --data_root "$V2" --data_name v2 \
-            --num_iterations "$K" --allow_flag_mismatch \
-            --prior imu --spec mems_consumer --ratios 1.0
-
-        run --data_root "$V2" --data_name v2 \
-            --num_iterations "$K" --allow_flag_mismatch \
-            --prior none
-    done
-fi
-
-echo "── C. stress windows"
-for P in "--prior none" "--prior gt --ratios 1.0" "--prior imu --spec mems_consumer --ratios 1.0" "--prior noisy --profile inertial_consumer --level 1.0 --ratios 1.0"; do stress --data_root $V2 --data_name v2 $P; done
-
-echo "── D. depth prior: cross-effect on pose"
-for DR in 0.3 0.5 1.0; do run --data_root $V2 --data_name v2 --prior none --depth_ratio $DR --eval_depth --z_far 500; done
-run --data_root $V2 --data_name v2 --prior imu --spec mems_consumer --ratios 1.0 --depth_ratio 0.5 --eval_depth --z_far 500
-
-echo "── E. V2 per environment"
-perenv --prior none; perenv --prior gt --ratios 1.0; perenv --prior imu --spec mems_consumer --ratios 1.0
-
-# [FIX] Final test sets are not part of routine development evaluation.
-if [ "${RUN_TEST:-0}" != "1" ]; then
-    echo "Development evaluation finished. Final test sets were not evaluated."
-    exit 0
-fi
-echo "── F. held-out platform TEST splits (final check; skipped if absent)"
-while read -r DIR NAME PROF FPS ZF; do [ -d "$DIR" ] || { echo "skip $NAME"; continue; }
-  run --data_root $DIR --data_name $NAME --prior none --fps $FPS --eval_depth --z_far $ZF
-  run --data_root $DIR --data_name $NAME --prior gt --ratios 1.0 --fps $FPS --eval_depth --z_far $ZF --dump_iters
-  for L in 1.0 2.0; do run --data_root $DIR --data_name $NAME --prior noisy --profile $PROF --level $L --ratios 1.0 --fps $FPS --dump_iters; done
-done <<'EOF'
-
-datasets/splits/tartanair_v1_test v1-test     inertial_consumer 10 1000
-datasets/splits/vkitti2_test      vkitti-test odometric_wheel   10 655
-datasets/splits/tum_test          tum-test    inertial_handheld 30 10
-datasets/splits/c3vd_test         c3vd-test   em_tracker        30 0.15
-EOF
-echo "suite done -> $OUT ; python eval/make_tables.py --bench outputs/bench"
+echo "Evaluation finished: arch=$ARCH role=$SCOPE part=$PART out=$OUT"

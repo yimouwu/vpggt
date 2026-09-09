@@ -32,7 +32,7 @@ def main():
             idx = st + np.arange(a.frames) * a.stride
             r_, t_, _ = pairwise_errors(c2w[idx], noisy[idx]); rot.append(r_); tra.append(t_)
         m = summarize(np.concatenate(rot), np.concatenate(tra))
-        print(f"  {os.path.basename(f):26s} RRA@2 {m['RRA2']:6.2f} RRA@5 {m['RRA5']:6.2f} | RTA@2 {m['RTA2']:6.2f} RTA@5 {m['RTA5']:6.2f} | AUC@30 {m['AUC30']:6.2f} | pairs_R {m["n_pairs_R"]} | pairs_T {m["n_pairs_T"]}")
+        print(f"  {os.path.basename(f):26s} RRA@2 {m['RRA2']:6.2f} RRA@5 {m['RRA5']:6.2f} | RTA@2 {m['RTA2']:6.2f} RTA@5 {m['RTA5']:6.2f} | AUC@30 {m['AUC30']:6.2f} | pairs_R {m['n_pairs_R']} | pairs_T {m['n_pairs_T']}")
 
 
 if __name__ == "__main__":

@@ -126,18 +126,34 @@ TU_ANN = "datasets/annotations/tum_train"
 C3 = "datasets/splits/c3vd_train"
 C3_ANN = "datasets/annotations/c3vd_train"
 
+# Logical sampling budgets, NOT upper bounds on raw frame indices.
+# Proposed expanded budget; confirm runtime before launching C1/C2.
+train_samples = {
+    "tartanair_v1": 70_000,
+    "vkitti2": 13_000,
+    "tum": 4_000,
+    "c3vd": 8_000,
+}
+
 _common = (
     f"use_cache=True, top_k=64, aug_crop=16, resolution={resolution}, "
     f"transform=ColorJitter, seed=985, prior_clean_prob={prior_clean_prob}"
 )
 
 train_dataset = (
-    f"40_000 @ TarTanAirV1(dataset_location='{TA}', annotation_dir='{TA_ANN}', "
+    f"{train_samples['tartanair_v1']:_} @ "
+    f"TarTanAirV1(dataset_location='{TA}', annotation_dir='{TA_ANN}', "
     f"z_far=1000, {_common})"
-    f" + 8_000 @ Vkitti2(dataset_location='{VK}', annotation_dir='{VK_ANN}', "
+
+    f" + {train_samples['vkitti2']:_} @ "
+    f"Vkitti2(dataset_location='{VK}', annotation_dir='{VK_ANN}', "
     f"z_far=655, {_common})"
-    f" + 4_000 @ TumRGBD(dataset_location='{TU}', annotation_dir='{TU_ANN}', "
+
+    f" + {train_samples['tum']:_} @ "
+    f"TumRGBD(dataset_location='{TU}', annotation_dir='{TU_ANN}', "
     f"z_far=10, {_common})"
-    f" + 4_000 @ C3VD(dataset_location='{C3}', annotation_dir='{C3_ANN}', "
+
+    f" + {train_samples['c3vd']:_} @ "
+    f"C3VD(dataset_location='{C3}', annotation_dir='{C3_ANN}', "
     f"z_far=0.15, {_common})"
 )

@@ -18,6 +18,10 @@ import cv2, numpy as np, torch
 from PIL import Image
 from safetensors.torch import load_file
 from scipy.spatial.transform import Rotation
+import inspect
+import random
+from pathlib import Path
+from decimal import Decimal, InvalidOperation
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from vpggt.models.vpggt import VPGGT
@@ -25,14 +29,26 @@ from vpggt.utils.pose_enc import pose_encoding_to_extri_intri
 from vpggt.utils.geometry import closed_form_inverse_se3
 from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
 from vpggt.datasets.utils.imu_dr import IMU_SPECS, load_axis_map, window_dead_reckoning
+from vpggt.heads.head_act import activate_pose
 
-PROTOCOL = "v3.4"
+PROTOCOL = "v3.5"
 BASE = "checkpoints/OmniVGGT.safetensors"
 EPS_T = 1e-6
-MKEYS = ["RRA2", "RRA5", "RRA15", "RTA2", "RTA5", "RTA15", "AUC15", "AUC30", "n_pairs_R", "n_pairs_T", "ATE", "AbsRel", "d125"]
+MKEYS = [
+    "RRA2", "RRA5", "RRA15",
+    "RTA2", "RTA5", "RTA15",
+    "AUC15", "AUC30",
+    "RTA2_dir", "RTA5_dir", "RTA15_dir",
+    "AUC15_dir", "AUC30_dir",
+    "n_pairs_R", "n_pairs_T",
+    "ATE", "AbsRel", "d125",
+    "AbsRel_unprovided", "d125_unprovided",
+    "n_depth_frames", "n_depth_unprovided",
+    "n_windows", "n_scenes",
+]
 
 
-# ───────────────────────────────────────────── provenance
+#  provenance
 def git_rev():
     try: return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
     except Exception: return "nogit"
@@ -56,7 +72,7 @@ def find_run_meta(ckpt):
     return {}
 
 
-# ───────────────────────────────────────────── data
+#  data
 def discover_scenes(root):
     out = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
@@ -65,26 +81,94 @@ def discover_scenes(root):
     return sorted(out)
 
 def load_scene(scene_dir):
-    """frames [(rgb, depth|None)], c2w [N,4,4], K [N,3,3], ids [N] = frame numbers parsed from the stems."""
-    frames, c2w, K, ids = [], [], [], []
-    for c in sorted(glob.glob(os.path.join(scene_dir, "*_cam.npz"))):
-        stem = c[:-len("_cam.npz")]
-        rgb = stem + "_rgb.png"
-        if not os.path.exists(rgb):
-            rgb = stem + "_rgb.jpg"
-            if not os.path.exists(rgb): continue
-        dep = stem + "_depth.npy"
-        if not os.path.exists(dep): dep = stem + "_depth.png"
-        z = np.load(c)
-        frames.append((rgb, dep if os.path.exists(dep) else None))
-        c2w.append(z["camera_pose"].astype(np.float64)); K.append(z["camera_intrinsics"].astype(np.float64))
-        try: ids.append(int(os.path.basename(stem)))
-        except ValueError: ids.append(-1)
-    return frames, np.stack(c2w), np.stack(K), np.asarray(ids)
+    frames, c2w, intrinsics, ids = [], [], [], []
+    camera_files = glob.glob(os.path.join(scene_dir, "*_cam.npz"))
 
-def read_depth(path):
-    if path.endswith(".npy"): return np.load(path).astype(np.float32)
-    return cv2.imread(path, cv2.IMREAD_UNCHANGED).astype(np.float32) / 100.0   # VKITTI2 uint16 cm
+    def order_key(path):
+        name = os.path.basename(path)[:-len("_cam.npz")]
+        try:
+            number = Decimal(name)
+            if number.is_finite():
+                return (0, number)
+        except InvalidOperation:
+            pass
+        return (1, name)
+
+    for camera_file in sorted(camera_files, key=order_key):
+        stem = camera_file[:-len("_cam.npz")]
+
+        rgb = next(
+            (p for p in (stem + "_rgb.png", stem + "_rgb.jpg")
+             if os.path.isfile(p)),
+            None,
+        )
+        dep = next(
+            (p for p in (stem + "_depth.npy", stem + "_depth.png")
+             if os.path.isfile(p)),
+            None,
+        )
+
+        # All current benchmark domains require RGB and depth supervision.
+        if rgb is None or dep is None:
+            raise FileNotFoundError(
+                f"Incomplete benchmark frame: {stem}; RGB={rgb}, depth={dep}"
+            )
+
+        with np.load(camera_file, allow_pickle=False) as z:
+            T = np.asarray(z["camera_pose"], dtype=np.float64)
+            K = np.asarray(z["camera_intrinsics"], dtype=np.float64)
+
+        if T.shape != (4, 4) or K.shape != (3, 3):
+            raise ValueError(f"Bad camera shapes: {camera_file}")
+        if not np.isfinite(T).all() or not np.isfinite(K).all():
+            raise ValueError(f"Non-finite camera arrays: {camera_file}")
+        if not np.allclose(T[3], [0, 0, 0, 1], atol=1e-6):
+            raise ValueError(f"Bad homogeneous camera matrix: {camera_file}")
+
+        R = T[:3, :3]
+        if (not np.allclose(R.T @ R, np.eye(3), atol=2e-3)
+                or not np.isclose(np.linalg.det(R), 1.0, atol=2e-3)):
+            raise ValueError(f"Invalid GT rotation: {camera_file}")
+        if K[0, 0] <= 0 or K[1, 1] <= 0:
+            raise ValueError(f"Invalid GT focal length: {camera_file}")
+
+        frames.append((rgb, dep))
+        c2w.append(T)
+        intrinsics.append(K)
+
+        try:
+            ids.append(int(os.path.basename(stem)))
+        except ValueError:
+            ids.append(-1)
+
+    if not frames:
+        raise ValueError(f"No complete frames in {scene_dir}")
+
+    return (
+        frames,
+        np.stack(c2w),
+        np.stack(intrinsics),
+        np.asarray(ids),
+    )
+
+def read_depth(path, png_divisor=None):
+    if path.endswith(".npy"):
+        depth = np.load(path, allow_pickle=False).astype(np.float32)
+    else:
+        if png_divisor is None or png_divisor <= 0:
+            raise ValueError(
+                f"Declare --png_depth_divisor for PNG depth: {path}"
+            )
+        raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            raise ValueError(f"Unreadable depth: {path}")
+        depth = raw.astype(np.float32) / png_divisor
+
+    if depth.ndim == 3 and depth.shape[-1] == 1:
+        depth = depth[..., 0]
+    if depth.ndim != 2:
+        raise ValueError(f"Unexpected depth shape: {path}: {depth.shape}")
+    return depth
 
 def prep_images(paths, target=518):
     ims, scales = [], []
@@ -95,11 +179,46 @@ def prep_images(paths, target=518):
         scales.append((nw / W, nh / H))
     return torch.stack(ims), scales
 
-def scene_key(scene):                      # stable identity: the physical directory (symlinked splits resolve to it)
-    return zlib.crc32(os.path.realpath(scene).encode())
+def scene_identity(scene):
+    # Stable across repository relocations and split symlinks.
+    root = Path("datasets/processed").resolve()
+    physical = Path(scene).resolve()
+    return physical.relative_to(root).as_posix()
 
+def scene_key(scene):
+    return zlib.crc32(scene_identity(scene).encode())
 
-# ───────────────────────────────────────────── metrics
+def window_starts(n, frames, stride, max_windows):
+    span = (frames - 1) * stride + 1
+    if n < span:
+        return []
+
+    # Up to max_windows, spread over the sequence.
+    # Raw temporal spans do not overlap.
+    count = min(max_windows, n // span)
+    if count == 1:
+        return [(n - span) // 2]
+
+    starts = np.rint(np.linspace(0, n - span, count)).astype(int)
+    if len(set(starts.tolist())) != count:
+        raise RuntimeError("Duplicate window starts")
+    if np.any(np.diff(starts) < span):
+        raise RuntimeError("Unexpected overlapping temporal spans")
+    return starts.tolist()
+
+def iter_scene_windows(scenes, args):
+    for si, scene in enumerate(scenes):
+        frames, c2w, K, ids = load_scene(scene)
+        starts = window_starts(
+            len(frames), args.frames, args.stride, args.windows_per_scene
+        )
+        if not starts:
+            print(f"[skip_gt] too short: {scene}, frames={len(frames)}")
+            continue
+        for wi, start in enumerate(starts):
+            yield si, wi, scene, frames, c2w, K, ids, start
+
+# metrics
 def pairwise_errors(c2w_gt, c2w_est):
     """rot [P] deg; tra [P] deg (NaN when the GT pair has no baseline); pairs [P,2] (i<j)."""
     # [FIX] Non-finite predictions are failures, not unscorable GT pairs.
@@ -140,15 +259,44 @@ def pair_masks(pairs, anchored, S):
 
 def summarize(rot, tra):
     out = {k: float("nan") for k in MKEYS}
-    if rot.size == 0: return out
-    ok = np.isfinite(tra)
-    out.update(RRA2=100 * np.mean(rot < 2), RRA5=100 * np.mean(rot < 5), RRA15=100 * np.mean(rot < 15),
-               n_pairs_R=int(rot.size), n_pairs_T=int(ok.sum()))
-    if ok.any():
-        tt, e = tra[ok], np.maximum(rot[ok], tra[ok])
-        out.update(RTA2=100 * np.mean(tt < 2), RTA5=100 * np.mean(tt < 5), RTA15=100 * np.mean(tt < 15),
-                   AUC15=100 * np.mean([(e < t).mean() for t in range(1, 16)]),
-                   AUC30=100 * np.mean([(e < t).mean() for t in range(1, 31)]))
+    out.update(n_pairs_R=int(rot.size), n_pairs_T=0)
+
+    if rot.size == 0:
+        return out
+
+    if not np.isfinite(rot).all():
+        raise ValueError("Non-finite rotation errors")
+
+    # NaN translation is reserved for a GT pair with no valid baseline.
+    valid_t = np.isfinite(tra)
+    out["n_pairs_T"] = int(valid_t.sum())
+
+    for threshold in (2, 5, 15):
+        out[f"RRA{threshold}"] = 100.0 * np.mean(rot < threshold)
+
+    if not valid_t.any():
+        return out
+
+    directed = tra[valid_t]
+    sign_free = np.minimum(directed, 180.0 - directed)
+
+    def auc(t_errors, threshold):
+        errors = np.maximum(rot[valid_t], t_errors)
+        histogram, _ = np.histogram(
+            errors, bins=np.arange(threshold + 1)
+        )
+        return float(
+            100.0 * np.cumsum(histogram / len(errors)).mean()
+        )
+
+    for suffix, errors in (("", sign_free), ("_dir", directed)):
+        for threshold in (2, 5, 15):
+            out[f"RTA{threshold}{suffix}"] = float(
+                100.0 * np.mean(errors < threshold)
+            )
+        for threshold in (15, 30):
+            out[f"AUC{threshold}{suffix}"] = auc(errors, threshold)
+
     return out
 
 def kabsch(P, Q, with_scale=True):
@@ -171,41 +319,112 @@ def ate_rmse(pred_c2w, gt_c2w, with_scale=True):
     return float(np.sqrt((((s * (R @ P.T).T + t) - Q) ** 2).sum(1).mean()))
 
 def copy_on_anchors(c2w_vis, c2w_prior, anchored):
-    """Training-free fusion: stitch the vision-only trajectory onto the prior (sim(3) over >=3 anchored frames), then
-    overwrite anchored frames with the prior. None when not enough anchors."""
     A = [int(i) for i in anchored]
-    if len(A) < 3: return None
-    s, R, t = kabsch(c2w_vis[A][:, :3, 3], c2w_prior[A][:, :3, 3], True)
-    if not (np.isfinite(s) and s > 0): return None
-    out = sim3_apply(c2w_vis, s, R, t); out[A] = c2w_prior[A]
+    if len(A) < 3:
+        return None
+
+    P = c2w_vis[A, :3, 3]
+    Q = c2w_prior[A, :3, 3]
+
+    # A position-only Sim3 stitch is not uniquely constrained
+    # by a collapsed or collinear anchor configuration.
+    for X in (P - P.mean(0), Q - Q.mean(0)):
+        singular_values = np.linalg.svd(X, compute_uv=False)
+        if singular_values[0] <= 0:
+            return None
+        if singular_values[1] <= 1e-8 * singular_values[0]:
+            return None
+
+    scale, rotation, translation = kabsch(P, Q, True)
+    if not np.isfinite(scale) or scale <= 0:
+        return None
+
+    out = sim3_apply(c2w_vis, scale, rotation, translation)
+    out[A] = c2w_prior[A]
     return out
 
 def depth_metrics(pred, gt, z_far=0.0):
-    m = (gt > 1e-4) & np.isfinite(gt) & (pred > 1e-6)
-    if z_far > 0: m &= gt < z_far
-    if m.sum() < 100: return None
-    p, g = pred[m].astype(np.float64), gt[m].astype(np.float64)
-    p = p * (np.median(g) / max(np.median(p), 1e-9))
-    return float(np.mean(np.abs(p - g) / g)), float(np.mean(np.maximum(p / g, g / p) < 1.25) * 100)
+    # Eligibility depends ONLY on GT, not on whether the prediction succeeds.
+    mask = np.isfinite(gt) & (gt > 1e-4)
+    if z_far > 0:
+        mask &= gt < z_far
+
+    if mask.sum() < 100:
+        return None
+
+    p = np.asarray(pred[mask], dtype=np.float64)
+    g = np.asarray(gt[mask], dtype=np.float64)
+
+    if not np.isfinite(p).all() or np.any(p <= 0):
+        raise FloatingPointError(
+            "Invalid predicted depth on GT-valid pixels; "
+            "the run is not allowed to discard those pixels."
+        )
+
+    median_p = np.median(p)
+    if not np.isfinite(median_p) or median_p <= 0:
+        raise FloatingPointError("Invalid depth alignment scale")
+
+    p = p * (np.median(g) / median_p)
+    if not np.isfinite(p).all():
+        raise FloatingPointError("Non-finite aligned depth")
+
+    abs_rel = np.mean(np.abs(p - g) / g)
+    delta = 100.0 * np.mean(np.maximum(p / g, g / p) < 1.25)
+    return float(abs_rel), float(delta)
 
 
-# ───────────────────────────────────────────── aggregation
-def new_bucket(): return {"rot": [], "tra": [], "pairs": [], "cam": [], "ate": [], "ar": [], "dl": []}
+#  aggregation
+def new_bucket():
+    return {
+        "rot": [], "tra": [], "pairs": [], "cam": [],
+        "ate": [], "ar": [], "dl": [],
+        "ar_u": [], "dl_u": [],
+        "window_ids": [], "scene_ids": [],
+    }
 
-def agg(b, S, mask_name=None):
-    if not b["rot"]: return {k: float("nan") for k in MKEYS}
+def agg(bucket, S, mask_name=None):
+    rr, tt = [], []
+
+    for rot, tra, pairs, cam in zip(
+        bucket["rot"], bucket["tra"],
+        bucket["pairs"], bucket["cam"]
+    ):
+        if mask_name is not None:
+            selected = pair_masks(pairs, cam.tolist(), S)[mask_name]
+            rot, tra = rot[selected], tra[selected]
+        rr.append(rot)
+        tt.append(tra)
+
+    rot = np.concatenate(rr) if rr else np.empty(0)
+    tra = np.concatenate(tt) if tt else np.empty(0)
+    result = summarize(rot, tra)
+
+    result["n_windows"] = len(bucket["window_ids"])
+    result["n_scenes"] = len(set(bucket["scene_ids"]))
+    result["support_sha256"] = hashlib.sha256(
+        json.dumps(sorted(bucket["window_ids"])).encode()
+    ).hexdigest()
+
+    result["n_depth_frames"] = 0
+    result["n_depth_unprovided"] = 0
+
     if mask_name is None:
-        rot, tra = np.concatenate(b["rot"]), np.concatenate(b["tra"])
-    else:
-        rr, tt = [], []
-        for r_, t_, p_, c_ in zip(b["rot"], b["tra"], b["pairs"], b["cam"]):
-            mk = pair_masks(p_, c_.tolist(), S)[mask_name]; rr.append(r_[mk]); tt.append(t_[mk])
-        rot, tra = np.concatenate(rr), np.concatenate(tt)
-    row = summarize(rot, tra)
-    if mask_name is None:                                     # window-level quantities are NOT copied into pair buckets
-        for key, src in (("ATE", "ate"), ("AbsRel", "ar"), ("d125", "dl")):
-            v = [x for x in b[src] if np.isfinite(x)]; row[key] = float(np.mean(v)) if v else float("nan")
-    return row
+        for key, source in (
+            ("ATE", "ate"),
+            ("AbsRel", "ar"),
+            ("d125", "dl"),
+            ("AbsRel_unprovided", "ar_u"),
+            ("d125_unprovided", "dl_u"),
+        ):
+            values = np.asarray(bucket[source], dtype=float)
+            valid = values[np.isfinite(values)]
+            result[key] = float(valid.mean()) if valid.size else float("nan")
+
+        result["n_depth_frames"] = len(bucket["ar"])
+        result["n_depth_unprovided"] = len(bucket["ar_u"])
+
+    return result
 
 def _jsonable(arr):
     # [FIX] Preserve precision; round only for display.
@@ -215,7 +434,7 @@ def _jsonable(arr):
     ]
 
 
-# ───────────────────────────────────────────── main
+#  main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True); ap.add_argument("--ckpt", default=BASE); ap.add_argument("--base_ckpt", default=BASE)
@@ -239,7 +458,24 @@ def main():
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--wandb_entity", default="vpggt")
     ap.add_argument("--wandb_project", default="vpggt")
+    ap.add_argument("--windows_per_scene", type=int, default=10)
+    ap.add_argument("--png_depth_divisor", type=float, default=None)
+    ap.add_argument("--split_role", choices=["dev", "final"], default="dev")
     args = ap.parse_args()
+
+    if args.frames < 2 or args.stride < 1:
+        ap.error("--frames must be >=2 and --stride must be >=1")
+    if args.max_scenes < 1 or args.windows_per_scene < 1:
+        ap.error("--max_scenes and --windows_per_scene must be positive")
+    if not 0.0 <= args.depth_ratio <= 1.0:
+        ap.error("--depth_ratio must lie in [0, 1]")
+    if args.png_depth_divisor is not None and args.png_depth_divisor <= 0:
+        ap.error("--png_depth_divisor must be positive")
+    if args.allow_missing:
+        ap.error(
+            "--allow_missing is disabled in protocol v3.5. "
+            "Use a complete checkpoint and the correct model class."
+        )
 
     # [K] Normal evaluation uses the checkpoint's training configuration.
     checkpoint_meta = find_run_meta(args.ckpt)
@@ -257,112 +493,541 @@ def main():
     eval_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{git_rev()}-{os.getpid()}"
 
     # ── model + hygiene
-    model = VPGGT(enable_camera=True, enable_depth=True, enable_point=False, use_prior_init=args.use_prior_init, enable_checkpoint=False)
-    load_any = lambda p: load_file(p) if p.endswith(".safetensors") else torch.load(p, map_location="cpu")
-    sd = load_any(args.base_ckpt)
-    if os.path.abspath(args.ckpt) != os.path.abspath(args.base_ckpt):
-        sd.update(load_any(args.ckpt))                                  # candidate keys win; depth head from base if absent
-    meta = checkpoint_meta; problems = []
-    tf = meta.get("flags", {}).get("use_prior_init")
-    if tf is not None and bool(tf) != args.use_prior_init:
-        problems.append(f"trained with use_prior_init={tf} but evaluating with {args.use_prior_init}")
-    if problems and not args.allow_flag_mismatch:
-        raise SystemExit("[FATAL] flag/checkpoint mismatch:\n  - " + "\n  - ".join(problems))
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    bad_u = [k for k in unexpected if not k.startswith(("point_head.", "track_head."))]
-    if bad_u or (missing and not args.allow_missing):
-        raise SystemExit(f"[FATAL] weight mismatch: missing={missing[:8]} unexpected={bad_u[:8]} (use --allow_missing only for pure-vision bases)")
-    if missing and args.prior != "none":
-        raise SystemExit("[FATAL] --allow_missing base (untrained prior modules) may only run --prior none")
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+
+    native_vggt = args.arch.lower() == "vggt"
+
+    if native_vggt:
+        if args.prior != "none" or args.depth_ratio != 0:
+            raise SystemExit("Native VGGT only supports vision-only rows here.")
+        if args.use_prior_init:
+            raise SystemExit("PRC cannot be enabled on the native VGGT row.")
+        if args.num_iterations != 4:
+            raise SystemExit("This native VGGT evaluation path uses default K=4.")
+
+        try:
+            from vggt.models.vggt import VGGT
+        except ImportError as exc:
+            raise SystemExit(
+                "Official VGGT package is not importable. "
+                "Do not replace it with a partially loaded VPGGT."
+            ) from exc
+
+        model = VGGT()
+        model.point_head = None
+        model.track_head = None
+    else:
+        model = VPGGT(
+            enable_camera=True,
+            enable_depth=True,
+            enable_point=False,
+            use_prior_init=args.use_prior_init,
+            enable_checkpoint=False,
+        )
+
+    if not os.path.isfile(args.ckpt):
+        raise FileNotFoundError(args.ckpt)
+
+    if args.ckpt.endswith(".safetensors"):
+        state = load_file(args.ckpt, device="cpu")
+    else:
+        state = torch.load(
+            args.ckpt, map_location="cpu", weights_only=True
+        )
+
+    if isinstance(state, dict) and "state_dict" in state:
+        state = state["state_dict"]
+
+    if not isinstance(state, dict) or not state:
+        raise TypeError("Checkpoint is not a non-empty state_dict.")
+    if not all(isinstance(k, str) and torch.is_tensor(v)
+               for k, v in state.items()):
+        raise TypeError("Expected a flat tensor state_dict.")
+
+    # No base/candidate overlay.
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    bad_unexpected = [
+        key for key in unexpected
+        if not key.startswith(("point_head.", "track_head."))
+    ]
+    if missing or bad_unexpected:
+        raise SystemExit(
+            "[FATAL] checkpoint mismatch\n"
+            f"missing={missing}\nunexpected={bad_unexpected}"
+        )
+    del state
+
+    meta = checkpoint_meta
+    trained_prc = meta.get("flags", {}).get("use_prior_init")
+    if (trained_prc is not None
+            and bool(trained_prc) != args.use_prior_init
+            and not args.allow_flag_mismatch):
+        raise SystemExit(
+            f"PRC flag mismatch: trained={trained_prc}, "
+            f"evaluating={args.use_prior_init}"
+        )
+
     model.to(device).eval()
+    model.requires_grad_(False)
+
+    # Evaluation-only instrumentation. It captures the actual state returned
+    # by the existing PRC helper; it does not implement a second gauge formula.
+    if args.use_prior_init:
+        head = model.camera_head
+        original_prc = getattr(head, "_prior_residual_connection", None)
+        if original_prc is None:
+            raise RuntimeError("Cannot capture PRC state: helper is absent.")
+
+        def capture_prc(*positional, **keyword):
+            state = original_prc(*positional, **keyword)
+            if not torch.is_tensor(state) or state.shape[-1] != 9:
+                raise TypeError("Unexpected PRC helper return value.")
+            head.last_anchor_pose_enc = activate_pose(
+                state,
+                trans_act=head.trans_act,
+                quat_act=head.quat_act,
+                fl_act=head.fl_act,
+            ).detach().clone()
+            return state
+
+        head._prior_residual_connection = capture_prc
+
+    def infer(**kwargs):
+        if native_vggt:
+            if kwargs["camera_prior_index"] or kwargs["depth_prior_index"]:
+                raise RuntimeError("Auxiliary inputs requested for native VGGT.")
+            return model(kwargs["images"])
+
+        head = model.camera_head
+        head.last_anchor_pose_enc = None
+        head.last_gauge_s = None
+        head.last_t0_norm = None
+
+        # Do not expose unavailable camera/depth values to the model.
+        camera_indices = kwargs["camera_prior_index"]
+        depth_indices = kwargs["depth_prior_index"]
+
+        E = kwargs["extrinsics"]
+        K_input = kwargs["intrinsics"]
+        B, N = E.shape[:2]
+
+        safe_E = torch.eye(
+            4, device=E.device, dtype=E.dtype
+        )[:3].reshape(1, 1, 3, 4).expand(B, N, 3, 4).clone()
+
+        safe_K = torch.eye(
+            3, device=K_input.device, dtype=K_input.dtype
+        ).reshape(1, 1, 3, 3).expand(B, N, 3, 3).clone()
+
+        if camera_indices:
+            safe_E[:, camera_indices] = E[:, camera_indices]
+            safe_K[:, camera_indices] = K_input[:, camera_indices]
+
+        safe_depth = torch.zeros_like(kwargs["depth"])
+        safe_mask = torch.zeros_like(kwargs["mask"])
+        if depth_indices:
+            safe_depth[:, depth_indices] = kwargs["depth"][:, depth_indices]
+            safe_mask[:, depth_indices] = kwargs["mask"][:, depth_indices]
+
+        kwargs.update(
+            extrinsics=safe_E,
+            intrinsics=safe_K,
+            depth=safe_depth,
+            mask=safe_mask,
+        )
+        return model.inference(**kwargs)
+
     ck_sha, base_sha = sha8(args.ckpt), sha8(args.base_ckpt)
-    print(f"[load] arch={args.arch} ckpt={args.ckpt}[{ck_sha}] base=[{base_sha}] missing={len(missing)} unexpected={len(unexpected)}")
+    backend = f"{type(model).__module__}.{type(model).__name__}"
 
-    scenes = discover_scenes(args.data_root)[: args.max_scenes]
-    if not scenes: raise SystemExit(f"[FATAL] no scenes under {args.data_root}")
-    ratios = [0.0] if args.prior == "none" else [float(r) for r in args.ratios.split(",")]
-    partial = [r for r in ratios if 0.0 < r < 1.0]
-    res = {r: new_bucket() for r in ratios}; res["prior"] = new_bucket(); res_copy = {r: new_bucket() for r in partial}
-    it_res, it_mag, gauge_s, t0_norm, n_used, windows = {}, {}, [], [], 0, []
-    glb_files = []  # [VIS]
-    amp = torch.amp.autocast("cuda", dtype=torch.bfloat16) if (args.amp and device == "cuda") else torch.amp.autocast("cuda", enabled=False)
+    print(
+        f"[load] backend={backend} ckpt={args.ckpt}[{ck_sha}] "
+        f"missing={len(missing)} unused_extra={len(unexpected)} "
+        "base_overlay=False"
+    )
+
+    scenes = discover_scenes(args.data_root)[:args.max_scenes]
+    if not scenes:
+        raise SystemExit(f"No scenes under {args.data_root}")
+
+    ratios = (
+        [0.0] if args.prior == "none"
+        else [float(x) for x in args.ratios.split(",")]
+    )
+    if args.prior != "none":
+        if (not ratios or len(set(ratios)) != len(ratios)
+                or any(not 0 < r <= 1 for r in ratios)):
+            raise ValueError("Camera ratios must be distinct values in (0, 1].")
+        ratios = sorted(ratios)
+
+    partial = [r for r in ratios if 0 < r < 1]
+    res = {r: new_bucket() for r in ratios}
+    res_copy = {r: new_bucket() for r in partial}
+    res_prior = {r: new_bucket() for r in ratios if r > 0}
+    res_anchor = {}
+    it_res, it_mag = {}, {}
+    gauge_s, t0_norm = [], []
+
+    n_used = 0                    # number of windows
+    used_scenes = set()
+    windows, glb_files = [], []
     S = args.frames
+    noise_cache_key, noise_cache = None, None
 
-    for si, scene in enumerate(scenes):
-        frames, c2w_gt, K, ids = load_scene(scene)
-        n, span = len(frames), (S - 1) * args.stride + 1
-        if n < span:
-            continue  # [FIX] Exactly one full window is also valid.
+    amp = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if args.amp and device == "cuda"
+        else torch.amp.autocast("cuda", enabled=False)
+    )
+
+    for si, wi, scene, frames, c2w_gt, K, ids, start in iter_scene_windows(
+        scenes, args
+    ):
+        n = len(frames)
+        idx = start + np.arange(S) * args.stride
         key = scene_key(scene)
-        rng = np.random.default_rng([args.seed, key]); noise_rng = np.random.default_rng([args.seed, key, 1])
-        start = int(rng.integers(0, n - span + 1)); idx = start + np.arange(S) * args.stride
+        sid = scene_identity(scene)
         rel = os.path.relpath(scene, args.data_root)
 
-        # ── prior in METRIC units, before any normalization
         if args.prior == "noisy":
-            prof = {k: (v * args.level if isinstance(v, float) else v) for k, v in SENSOR_PROFILES[args.profile].items()}
-            c2w_prior = corrupt_trajectory(c2w_gt.copy(), prof, default_dt=1.0 / args.fps, rng=noise_rng, sample_grade=False)[idx]
+            if noise_cache_key != sid:
+                prof = {
+                    k: (v * args.level if isinstance(v, float) else v)
+                    for k, v in SENSOR_PROFILES[args.profile].items()
+                }
+                noise_rng = np.random.default_rng([args.seed, key, 1])
+                noise_cache = corrupt_trajectory(
+                    c2w_gt.copy(),
+                    prof,
+                    default_dt=1.0 / args.fps,
+                    rng=noise_rng,
+                    sample_grade=False,
+                )
+                noise_cache_key = sid
+                print("[noise-profile]", json.dumps(prof, default=str))
+            c2w_prior = np.asarray(noise_cache)[idx]
+
         elif args.prior == "imu":
             if not np.array_equal(ids, np.arange(n)):
-                raise SystemExit(f"[FATAL] {scene}: frame numbers are not contiguous; imu npz indexing would be misaligned")
-            dr = window_dead_reckoning(scene, c2w_gt, int(idx[0]), int(idx[-1]), M=load_axis_map(), frame_dt=1.0 / args.fps,
-                                       spec=args.spec, rng=noise_rng)
-            c2w_prior = dr[idx - idx[0]]
+                raise RuntimeError(
+                    f"{scene}: non-contiguous frame IDs; IMU indexing unsafe"
+                )
+            noise_rng = np.random.default_rng(
+                [args.seed, key, int(start), 2]
+            )
+            dr = window_dead_reckoning(
+                scene,
+                c2w_gt,
+                int(idx[0]),
+                int(idx[-1]),
+                M=load_axis_map(),
+                frame_dt=1.0 / args.fps,
+                spec=args.spec,
+                rng=noise_rng,
+            )
+            c2w_prior = np.asarray(dr)[idx - idx[0]]
+
         else:
             c2w_prior = c2w_gt[idx].copy()
-        c2w_prior = np.asarray(c2w_prior)
 
-        ims, scales = prep_images([frames[i][0] for i in idx]); _, _, H, W = ims.shape
+        if c2w_prior.shape != (S, 4, 4):
+            raise ValueError(f"Wrong prior shape: {c2w_prior.shape}")
+        if not np.isfinite(c2w_prior).all():
+            raise ValueError(f"Non-finite prior: {scene}, start={start}")
+
+        ims, scales = prep_images([frames[i][0] for i in idx])
+        _, _, H, W = ims.shape
         Ks = K[idx].copy()
-        for k_i, (sx, sy) in enumerate(scales): Ks[k_i, 0] *= sx; Ks[k_i, 1] *= sy
+        for j, (sx, sy) in enumerate(scales):
+            Ks[j, 0] *= sx
+            Ks[j, 1] *= sy
+
+        gt_window = c2w_gt[idx]
         images = ims[None].to(device)
-        extr = torch.from_numpy(closed_form_inverse_se3(c2w_prior)[:, :3][None]).float().to(device)
+        extr = torch.from_numpy(
+            closed_form_inverse_se3(c2w_prior)[:, :3][None]
+        ).float().to(device)
         intr = torch.from_numpy(Ks[None]).float().to(device)
-        dz = torch.zeros(1, S, H, W, 1, device=device); mz = torch.zeros(1, S, H, W, device=device)
+
+        dz = torch.zeros(1, S, H, W, 1, device=device)
+        mz = torch.zeros(1, S, H, W, device=device)
         gt_dep, dep_idx = None, []
+
         if args.eval_depth or args.depth_ratio > 0:
-            gt_dep = [cv2.resize(read_depth(frames[i][1]), (W, H), interpolation=cv2.INTER_NEAREST) if frames[i][1] else np.zeros((H, W), np.float32) for i in idx]
-        if args.depth_ratio > 0 and gt_dep is not None:
+            gt_dep = [
+                cv2.resize(
+                    read_depth(frames[i][1], args.png_depth_divisor),
+                    (W, H),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+                for i in idx
+            ]
+
+        if args.depth_ratio > 0:
             dep_idx = list(range(int(round(args.depth_ratio * S))))
-            dz = torch.from_numpy(np.stack(gt_dep)[None, ..., None]).float().to(device)
-            zcap = args.z_far if args.z_far > 0 else float("inf")
-            mz = ((dz[..., 0] > 1e-5) & (dz[..., 0] < zcap) & torch.isfinite(dz[..., 0])).float()
+            depths = np.stack(gt_dep)
+            valid = np.isfinite(depths) & (depths > 1e-4)
+            if args.z_far > 0:
+                valid &= depths < args.z_far
+
+            for j in dep_idx:
+                if not valid[j].any():
+                    raise ValueError(
+                        f"Declared depth prior has no valid pixels: "
+                        f"{scene}, frame={idx[j]}"
+                    )
+
+            # NaN * 0 is still NaN: explicitly replace invalid values.
+            clean_depths = np.where(valid, depths, 0.0).astype(np.float32)
+            dz = torch.from_numpy(
+                clean_depths[None, ..., None]
+            ).to(device)
+            mz = torch.from_numpy(
+                valid[None].astype(np.float32)
+            ).to(device)
+
+        content_hash = hashlib.sha256()
+        content_hash.update(ims.numpy().tobytes())
+        content_hash.update(gt_window.tobytes())
+        content_hash.update(Ks.tobytes())
+        if gt_dep is not None:
+            content_hash.update(np.stack(gt_dep).tobytes())
+
+        window_id = f"{sid}|start={start}|f={S}|s={args.stride}"
+        win = {
+            "protocol": PROTOCOL,
+            "eval_id": eval_id,
+            "arch": args.arch,
+            "ckpt_sha8": ck_sha,
+            "data": data_name,
+            "scene": rel,
+            "scene_id": sid,
+            "key": int(key),
+            "window_id": window_id,
+            "input_sha256": content_hash.hexdigest(),
+            "start": int(start),
+            "idx": idx.tolist(),
+            "frame_ids": ids[idx].tolist(),
+            "frame_files": [os.path.basename(frames[i][0]) for i in idx],
+            "depth_idx": dep_idx,
+            "condition": {
+                "prior": args.prior,
+                "profile": args.profile if args.prior == "noisy" else "",
+                "level": args.level if args.prior == "noisy" else 0.0,
+                "spec": args.spec if args.prior == "imu" else "",
+                "depth_ratio": args.depth_ratio,
+            },
+            "rows": {},
+            "diagnostics": {},
+        }
 
         def to_c2w(pe):
-            ei, _ = pose_encoding_to_extri_intri(pe, (H, W))
-            hom = np.tile(np.eye(4), (S, 1, 1)); hom[:, :3] = ei[0].float().cpu().numpy()
+            # Metric decoding is independent of network autocast.
+            pe_cpu = pe.detach().to(device="cpu", dtype=torch.float64)
+            ei, _ = pose_encoding_to_extri_intri(pe_cpu, (H, W))
+            hom = np.tile(np.eye(4), (S, 1, 1))
+            hom[:, :3] = ei[0].numpy()
             return np.linalg.inv(hom)
 
-        win = {"eval_id": eval_id, "arch": args.arch, "ckpt_sha8": ck_sha, "data": data_name, "scene": rel, "key": int(key),
-               "start": start, "idx": idx.tolist(), "prior": args.prior, "rows": {}}
+        def add_pose(bucket, row_key, estimate, anchors, prior_only=False):
+            rot, tra, pairs = pairwise_errors(gt_window, estimate)
+
+            if prior_only:
+                selected = pair_masks(pairs, anchors, S)["AA"]
+                rot, tra, pairs = (
+                    rot[selected], tra[selected], pairs[selected]
+                )
+                ate = ate_rmse(estimate[anchors], gt_window[anchors])
+            else:
+                ate = ate_rmse(estimate, gt_window)
+
+            bucket["rot"].append(rot)
+            bucket["tra"].append(tra)
+            bucket["pairs"].append(pairs)
+            bucket["cam"].append(np.asarray(anchors, dtype=np.int64))
+            bucket["ate"].append(ate)
+            bucket["window_ids"].append(window_id)
+            bucket["scene_ids"].append(sid)
+
+            win["rows"][row_key] = {
+                "cam_idx": anchors,
+                "pairs": pairs.tolist(),
+                "rot": _jsonable(rot),
+                # Raw translation errors remain direction-sensitive.
+                "tra": _jsonable(tra),
+                "ATE": ate,
+            }
+
         c2w_vis = None
         if partial and not args.no_copy_row:
             with torch.no_grad(), amp:
-                c2w_vis = to_c2w(model.inference(images=images, extrinsics=extr, intrinsics=intr, depth=dz, mask=mz,
-                                                 depth_prior_index=dep_idx, camera_prior_index=[], num_iterations=args.num_iterations)["pose_enc"])
+                visual_prediction = infer(
+                    images=images,
+                    extrinsics=extr,
+                    intrinsics=intr,
+                    depth=dz,
+                    mask=mz,
+                    depth_prior_index=dep_idx,
+                    camera_prior_index=[],
+                    num_iterations=args.num_iterations,
+                )
+            c2w_vis = to_c2w(visual_prediction["pose_enc"])
+            del visual_prediction
 
         for r in ratios:
             cam_idx = list(range(int(round(r * S))))
+
             with torch.no_grad(), amp:
-                pred = model.inference(images=images, extrinsics=extr, intrinsics=intr, depth=dz, mask=mz,
-                                       depth_prior_index=dep_idx, camera_prior_index=cam_idx, num_iterations=args.num_iterations)
+                pred = infer(
+                    images=images,
+                    extrinsics=extr,
+                    intrinsics=intr,
+                    depth=dz,
+                    mask=mz,
+                    depth_prior_index=dep_idx,
+                    camera_prior_index=cam_idx,
+                    num_iterations=args.num_iterations,
+                )
+
             c2w_pred = to_c2w(pred["pose_enc"])
-            # [VIS] begin: export actual model predictions, not GT-depth-assisted reconstructions.
-            if args.save_glb and (
-                args.visual_scenes < 0 or n_used < args.visual_scenes
-            ):
+            row_key = f"final@{r:.2f}"
+            add_pose(res[r], row_key, c2w_pred, cam_idx)
+
+            if args.eval_depth:
+                if "depth" not in pred:
+                    raise RuntimeError("Depth evaluation requested, no depth output.")
+                dp = pred["depth"][0, ..., 0].float().cpu().numpy()
+                depth_rows = []
+
+                for j in range(S):
+                    metrics = depth_metrics(dp[j], gt_dep[j], args.z_far)
+                    if metrics is None:
+                        depth_rows.append(None)
+                        continue
+
+                    ar, delta = metrics
+                    res[r]["ar"].append(ar)
+                    res[r]["dl"].append(delta)
+
+                    supplied = j in dep_idx
+                    if not supplied:
+                        res[r]["ar_u"].append(ar)
+                        res[r]["dl_u"].append(delta)
+
+                    depth_rows.append({
+                        "frame_index": j,
+                        "supplied": supplied,
+                        "AbsRel": ar,
+                        "d125": delta,
+                    })
+
+                win["rows"][row_key]["depth_frames"] = depth_rows
+
+            if r > 0:
+                # The input-only row uses only actually supplied anchors.
+                add_pose(
+                    res_prior[r],
+                    f"prior@{r:.2f}",
+                    c2w_prior,
+                    cam_idx,
+                    prior_only=True,
+                )
+
+            anchor_pe = getattr(
+                model.camera_head, "last_anchor_pose_enc", None
+            )
+            if args.use_prior_init and cam_idx:
+                if anchor_pe is None:
+                    raise RuntimeError("PRC enabled but no anchor state was captured.")
+                bucket = res_anchor.setdefault(r, new_bucket())
+                add_pose(
+                    bucket,
+                    f"anchor@{r:.2f}",
+                    to_c2w(anchor_pe),
+                    cam_idx,
+                )
+
+            if 0 < r < 1 and c2w_vis is not None:
+                copied = copy_on_anchors(c2w_vis, c2w_prior, cam_idx)
+                if copied is None:
+                    win["diagnostics"][f"copy@{r:.2f}"] = (
+                        "undefined: insufficient/degenerate anchor geometry"
+                    )
+                else:
+                    add_pose(
+                        res_copy[r], f"copy@{r:.2f}", copied, cam_idx
+                    )
+
+            if args.dump_iters:
+                pose_list = pred.get("pose_enc_list")
+                if pose_list is None or len(pose_list) != args.num_iterations:
+                    raise RuntimeError("Unexpected camera-iteration outputs.")
+
+                previous_t = None
+                for li, pe in enumerate(pose_list):
+                    tag = f"IT{li}"
+                    bucket = it_res.setdefault((r, tag), new_bucket())
+                    add_pose(
+                        bucket, f"{tag}@{r:.2f}", to_c2w(pe), cam_idx
+                    )
+
+                    current_t = pe[0, :, :3].float().cpu().numpy()
+                    if r == ratios[-1]:
+                        it_mag.setdefault(tag, []).append(
+                            float(np.linalg.norm(current_t, axis=-1).mean())
+                        )
+                        if previous_t is not None:
+                            reference_t = previous_t
+                            delta_tag = f"D{li}"
+                            if li == 1 and anchor_pe is not None:
+                                reference_t = (
+                                    anchor_pe[0, :, :3].float().cpu().numpy()
+                                )
+                                delta_tag = "D1_after_anchor"
+                            it_mag.setdefault(delta_tag, []).append(
+                                float(np.linalg.norm(
+                                    current_t - reference_t, axis=-1
+                                ).mean())
+                            )
+                    previous_t = current_t
+
+                if r == ratios[-1]:
+                    gs = getattr(model.camera_head, "last_gauge_s", None)
+                    t0 = getattr(model.camera_head, "last_t0_norm", None)
+                    if gs is not None:
+                        gauge_s.append(float(torch.as_tensor(gs).float().mean()))
+                    if t0 is not None:
+                        t0_norm.append(float(torch.as_tensor(t0).float().mean()))
+
+            # First window of each selected scene; same policy for all methods.
+            if (args.save_glb and wi == 0
+                    and (args.visual_scenes < 0
+                         or len(used_scenes) < args.visual_scenes)):
                 from vpggt.utils.misc import select_first_batch
-                from visual_util import get_world_points_from_depth, predictions_to_glb
+                from visual_util import (
+                    get_world_points_from_depth, predictions_to_glb
+                )
 
                 glb_dir = os.path.join(args.out_dir, "glb", eval_id)
                 os.makedirs(glb_dir, exist_ok=True)
-
                 glb_path = os.path.join(
                     glb_dir,
                     f"scene-{key}_start-{start}_ratio-{r:.3f}.glb",
                 )
 
-                pred_0 = select_first_batch(pred)
+                pred["images"] = images
+                pred_0 = select_first_batch(
+                    pred, weight_dtype=torch.float32
+                )
                 get_world_points_from_depth(pred_0)
                 glb = predictions_to_glb(
                     pred_0,
@@ -376,53 +1041,39 @@ def main():
                 )
                 glb.export(file_obj=glb_path)
                 glb_files.append(glb_path)
-
                 del glb, pred_0
-            # [VIS] end
-            rot, tra, pairs = pairwise_errors(c2w_gt[idx], c2w_pred)
-            b = res[r]; b["rot"].append(rot); b["tra"].append(tra); b["pairs"].append(pairs); b["cam"].append(np.asarray(cam_idx))
-            b["ate"].append(ate_rmse(c2w_pred, c2w_gt[idx]))
-            win["rows"][f"final@{r:.2f}"] = {"cam_idx": cam_idx, "rot": _jsonable(rot), "tra": _jsonable(tra)}
-            if args.eval_depth and gt_dep is not None and "depth" in pred:
-                dp = pred["depth"][0, ..., 0].float().cpu().numpy()
-                for s_i in range(S):
-                    o = depth_metrics(dp[s_i], gt_dep[s_i], args.z_far)
-                    if o: b["ar"].append(o[0]); b["dl"].append(o[1])
-            if 0.0 < r < 1.0 and c2w_vis is not None:
-                c2w_copy = copy_on_anchors(c2w_vis, c2w_prior, cam_idx)
-                if c2w_copy is not None:
-                    rc, tc, pc = pairwise_errors(c2w_gt[idx], c2w_copy); bc = res_copy[r]
-                    bc["rot"].append(rc); bc["tra"].append(tc); bc["pairs"].append(pc); bc["cam"].append(np.asarray(cam_idx))
-                    bc["ate"].append(ate_rmse(c2w_copy, c2w_gt[idx]))
-                    win["rows"][f"copy@{r:.2f}"] = {"cam_idx": cam_idx, "rot": _jsonable(rc), "tra": _jsonable(tc)}
-            if args.dump_iters and r == ratios[-1]:
-                prev_t = None
-                for li, pe in enumerate(pred["pose_enc_list"]):
-                    ri_, ti_, pr_ = pairwise_errors(c2w_gt[idx], to_c2w(pe))
-                    ib = it_res.setdefault(f"IT{li}", new_bucket())
-                    ib["rot"].append(ri_); ib["tra"].append(ti_); ib["pairs"].append(pr_); ib["cam"].append(np.asarray(cam_idx))
-                    win["rows"][f"IT{li}"] = {"cam_idx": cam_idx, "rot": _jsonable(ri_), "tra": _jsonable(ti_)}
-                    t_now = pe[0, :, :3].float().cpu().numpy()
-                    it_mag.setdefault(f"IT{li}", []).append(float(np.linalg.norm(t_now, axis=-1).mean()))
-                    if prev_t is not None: it_mag.setdefault(f"D{li}", []).append(float(np.linalg.norm(t_now - prev_t, axis=-1).mean()))
-                    prev_t = t_now
-                gs = getattr(model.camera_head, "last_gauge_s", None); t0 = getattr(model.camera_head, "last_t0_norm", None)
-                if gs is not None: gauge_s.append(float(gs.mean()))
-                if t0 is not None: t0_norm.append(float(t0.mean()))
-        rp, tp, pp = pairwise_errors(c2w_gt[idx], c2w_prior)
-        res["prior"]["rot"].append(rp); res["prior"]["tra"].append(tp); res["prior"]["pairs"].append(pp)
-        res["prior"]["cam"].append(np.arange(S)); res["prior"]["ate"].append(ate_rmse(c2w_prior, c2w_gt[idx]))
-        win["rows"]["prior"] = {"cam_idx": list(range(S)), "rot": _jsonable(rp), "tra": _jsonable(tp)}
-        windows.append(win); n_used += 1
-        print(f"[{si + 1}/{len(scenes)}] {rel} start={start}")
+
+            del pred
+
+        windows.append(win)
+        used_scenes.add(sid)
+        n_used += 1
+        print(
+            f"[scene {si + 1}/{len(scenes)} window {wi + 1}] "
+            f"{rel} start={start}"
+        )
+
+    if n_used == 0:
+        raise SystemExit("No valid evaluation windows; no result is published.")
+
+    window_digest = hashlib.sha256(
+        json.dumps([
+            (w["window_id"], w["input_sha256"])
+            for w in windows
+        ], sort_keys=True).encode()
+    ).hexdigest()
 
     # ── report
-    flags = {"use_prior_init": args.use_prior_init}
+    flags = {
+        "use_prior_init": args.use_prior_init,
+        "backend": backend,
+        "base_overlay": False,
+    }
     train_K = meta.get("flags", {}).get("camera_iterations")
     hdr = (f"\nprotocol={PROTOCOL} eval_id={eval_id} arch={args.arch} ckpt={args.ckpt}[{ck_sha}] base={args.base_ckpt}[{base_sha}] tag=\"{args.tag}\""
            f"\n  flags anchor={int(args.use_prior_init)} K={args.num_iterations} train_K={train_K} prior={args.prior}"
            + (f" profile={args.profile} level={args.level}" if args.prior == "noisy" else "") + (f" spec={args.spec}" if args.prior == "imu" else "")
-           + f" depth_ratio={args.depth_ratio}\n  data={data_name} root={args.data_root} frames={S} stride={args.stride} seed={args.seed} used={n_used}/{len(scenes)} amp={int(args.amp)}"
+           + f" depth_ratio={args.depth_ratio}\n  data={data_name} root={args.data_root} frames={S} stride={args.stride} seed={args.seed} scenes={len(used_scenes)}/{len(scenes)} windows={n_used} amp={int(args.amp)}"
            + (f"\n  train_meta exp={meta.get('exp_name')} git={meta.get('git')} flags={meta.get('flags')}" if meta else ""))
     cols = f"{'row':>10} {'RRA@2':>7} {'RRA@5':>7} {'RRA@15':>7} {'RTA@2':>7} {'RTA@5':>7} {'RTA@15':>7} {'AUC@15':>7} {'AUC@30':>7} {'nR':>6} {'nT':>6} {'ATE':>8} {'AbsRel':>7} {'d1.25':>7}"
     fmt = lambda tag, m: (f"{tag:>10} {m['RRA2']:>7.2f} {m['RRA5']:>7.2f} {m['RRA15']:>7.2f} {m['RTA2']:>7.2f} {m['RTA5']:>7.2f} {m['RTA15']:>7.2f} "
@@ -433,26 +1084,75 @@ def main():
         records.append({"protocol": PROTOCOL, "eval_id": eval_id, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "arch": args.arch,
                         "ckpt": args.ckpt, "ckpt_sha8": ck_sha, "base_ckpt": args.base_ckpt, "base_sha8": base_sha, "tag": args.tag,
                         "git": git_rev(), "flags": flags, "K": args.num_iterations, "train_K": train_K, "train_meta": meta,
-                        "data": {"name": data_name, "root": args.data_root, "frames": S, "stride": args.stride, "seed": args.seed,
-                                 "max_scenes": args.max_scenes, "n_used": n_used, "amp": bool(args.amp)},
+                        "data": {
+                            "name": data_name,
+                            "root": args.data_root,
+                            "role": args.split_role,
+                            "frames": S,
+                            "stride": args.stride,
+                            "seed": args.seed,
+                            "fps": args.fps,
+                            "time_source": "declared_nominal_fps",
+                            "z_far": args.z_far,
+                            "png_depth_divisor": args.png_depth_divisor,
+                            "max_scenes": args.max_scenes,
+                            "windows_per_scene": args.windows_per_scene,
+                            "n_used": len(used_scenes),
+                            "n_windows": n_used,
+                            "window_digest": window_digest,
+                            "amp": bool(args.amp and device == "cuda"),
+                            "preprocessing": "width518_height_round14_bicubic",
+                            "camera_selection": "prefix",
+                            "depth_selection": "prefix",
+                            "depth_alignment": "per_frame_median",
+                            "pose_metrics": "sign_free_primary_and_directed_diagnostic",
+                            "eval_source_sha8": sha8(__file__),
+                        },
                         "prior": {"kind": args.prior, "profile": args.profile if args.prior == "noisy" else "",
                                   "level": args.level if args.prior == "noisy" else 0.0, "spec": args.spec if args.prior == "imu" else "",
-                                  "ratio": ratio, "depth_ratio": args.depth_ratio},
+                                  "ratio": ratio, "depth_ratio": args.depth_ratio,
+                                  "actual_ratio": int(round(ratio * S)) / S,
+                                  "actual_depth_ratio": int(round(args.depth_ratio * S)) / S},
                         "row": row, "metrics": m})
 
     for r in ratios:
-        m = agg(res[r], S); lines.append(fmt(f"{r:.2f}", m)); emit("final", m, r)
-        if 0.0 < r < 1.0:
-            for mk in ("AA", "AU", "UU"):
-                m = agg(res[r], S, mk); lines.append(fmt(f"{r:.2f}:{mk}", m)); emit(f"final:{mk}", m, r)
+        m = agg(res[r], S)
+        lines.append(fmt(f"{r:.2f}", m))
+        emit("final", m, r)
+
+        if 0 < r < 1:
+            for bucket_name in ("AA", "AU", "UU"):
+                m = agg(res[r], S, bucket_name)
+                lines.append(fmt(f"{r:.2f}:{bucket_name}", m))
+                emit(f"final:{bucket_name}", m, r)
+
             if res_copy[r]["rot"]:
-                m = agg(res_copy[r], S); lines.append(fmt(f"copy{r:.2f}", m)); emit("copy", m, r)
-                for mk in ("AA", "AU", "UU"):
-                    m = agg(res_copy[r], S, mk); lines.append(fmt(f"copy{r:.2f}:{mk}", m)); emit(f"copy:{mk}", m, r)
-    m = agg(res["prior"], S); lines.append(fmt("prior", m)); emit("prior", m, 1.0)
+                m = agg(res_copy[r], S)
+                lines.append(fmt(f"copy{r:.2f}", m))
+                emit("copy", m, r)
+                for bucket_name in ("AA", "AU", "UU"):
+                    m = agg(res_copy[r], S, bucket_name)
+                    emit(f"copy:{bucket_name}", m, r)
+
+        if r in res_prior:
+            m = agg(res_prior[r], S)
+            lines.append(fmt(f"prior{r:.2f}", m))
+            emit("prior", m, r)
+
+        if r in res_anchor:
+            m = agg(res_anchor[r], S)
+            lines.append(fmt(f"anchor{r:.2f}", m))
+            emit("anchor", m, r)
+            if 0 < r < 1:
+                for bucket_name in ("AA", "AU", "UU"):
+                    m = agg(res_anchor[r], S, bucket_name)
+                    emit(f"anchor:{bucket_name}", m, r)
+
     if args.dump_iters:
-        for key_ in sorted(it_res):
-            m = agg(it_res[key_], S); lines.append(fmt(key_, m)); emit(key_, m, ratios[-1])
+        for (ratio, iteration), bucket in sorted(it_res.items()):
+            m = agg(bucket, S)
+            lines.append(fmt(f"{iteration}@{ratio:.2f}", m))
+            emit(iteration, m, ratio)
         lines.append("# iter-mag: " + " ".join(f"{k}|t|={np.mean(v):.4f}" for k, v in sorted(it_mag.items()) if k.startswith("IT")))
         lines.append("# iter-del: " + " ".join(f"{k}|d|={np.mean(v):.4f}" for k, v in sorted(it_mag.items()) if k.startswith("D")))
         if gauge_s:
@@ -461,7 +1161,10 @@ def main():
             records[-1]["metrics"]["gauge_s_med"] = float(np.median(g)); records[-1]["metrics"]["t0_norm_med"] = float(np.nanmedian(t0))
     txt = "\n".join(lines); print(txt)
     os.makedirs(args.out_dir, exist_ok=True)
-    stem = os.path.join(args.out_dir, f"{args.arch}__{data_name}__f{S}s{args.stride}")
+    stem = os.path.join(
+        args.out_dir,
+        f"{args.arch}__{data_name}__f{S}s{args.stride}__{eval_id}",
+    )
     with open(stem + ".txt", "a") as f: f.write(txt + "\n")
     with open(stem + ".jsonl", "a") as f:
         for rec in records: f.write(json.dumps(rec, sort_keys=True, default=str) + "\n")

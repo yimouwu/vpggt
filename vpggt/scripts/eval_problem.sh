@@ -1,33 +1,50 @@
 #!/usr/bin/env bash
-# Problem-stage evaluation: released weights only, zero training.
-# Runs on ONE GPU; do not overlap with 2-GPU training.
+# Released-weight problem evaluation: zero additional training.
+# Includes VGGT vision-only, OmniVGGT and A1.
+# Uses dev-role domains from the common evaluation manifest.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-# [LOG] Keep one experimental round separate from older benchmark outputs.
-BENCH_ROOT=${BENCH_ROOT:-outputs/bench}
+BENCH_ROOT=${BENCH_ROOT:-outputs/bench_stage1_r1}
 OUT="$BENCH_ROOT/problem"
-VG=checkpoints/VGGT-1B/model.pt
 
-# [FIX] Problem-stage evaluation never consumes final held-out tests.
+BASE=${BASE:-checkpoints/OmniVGGT.safetensors}
+VG=${VG:-checkpoints/VGGT-1B/model.pt}
+
+export BASE
 export RUN_TEST=0
+export EVAL_PART=${EVAL_PART:-core}
 
-if [ ! -f "$VG" ]; then
-    python -c "from huggingface_hub import hf_hub_download as d; d('facebook/VGGT-1B','model.pt',local_dir='checkpoints/VGGT-1B')"
-fi
+VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
+export CUDA_VISIBLE_DEVICES="${VISIBLE_DEVICES%%,*}"
 
-TAG="OmniVGGT released, zero training" \
+[[ -f "$BASE" ]] || {
+    echo "Missing OmniVGGT checkpoint: $BASE" >&2
+    exit 1
+}
+[[ -f "$VG" ]] || {
+    echo "Missing VGGT checkpoint: $VG" >&2
+    exit 1
+}
+
+mkdir -p "$OUT"
+
+NONE_ONLY=0 \
+TAG="OmniVGGT released; zero additional training" \
     bash vpggt/scripts/eval_suite.sh \
-    omnivggt checkpoints/OmniVGGT.safetensors "" "$OUT"
+    omnivggt "$BASE" "" "$OUT"
 
-TAG="PRC on released weights, zero training" \
+NONE_ONLY=0 \
+TAG="A1: PRC on released OmniVGGT; zero additional training" \
     bash vpggt/scripts/eval_suite.sh \
-    A1 checkpoints/OmniVGGT.safetensors "--use_prior_init" "$OUT"
+    A1 "$BASE" "--use_prior_init" "$OUT"
 
-NONE_ONLY=1 BASE="$VG" TAG="VGGT-1B, vision only (none rows)" \
+NONE_ONLY=1 \
+BASE="$VG" \
+TAG="VGGT released; native vision-only model; zero additional training" \
     bash vpggt/scripts/eval_suite.sh \
-    vggt "$VG" "--allow_flag_mismatch --allow_missing" "$OUT"
+    vggt "$VG" "" "$OUT"
 
 python eval/make_tables.py \
     --bench "$BENCH_ROOT" \
