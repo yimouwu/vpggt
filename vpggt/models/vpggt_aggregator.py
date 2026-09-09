@@ -202,13 +202,17 @@ class ZeroAggregator(Aggregator):
             extrinsics_selected = torch.index_select(extrinsics, dim=1, index=camera_idx_tensor)
             intrinsics_selected = torch.index_select(intrinsics, dim=1, index=camera_idx_tensor)
 
-            extrinsics_prior_normalized = self.normalize_extrinsics(extrinsics_selected)
-            pose_encoding = extri_intri_to_pose_encoding(
-                        extrinsics=extrinsics_prior_normalized,
-                        intrinsics=intrinsics_selected,
-                        image_size_hw=(H, W),
-                        pose_encoding_type="absT_quaR_FoV",
-            )
+            # [FIX / GEOM] Keep geometric normalization and pose encoding in fp32.
+            with torch.amp.autocast("cuda", enabled=False):
+                extrinsics_prior_normalized = self.normalize_extrinsics(
+                    extrinsics_selected.float()
+                )
+                pose_encoding = extri_intri_to_pose_encoding(
+                    extrinsics=extrinsics_prior_normalized,
+                    intrinsics=intrinsics_selected.float(),
+                    image_size_hw=(H, W),
+                    pose_encoding_type="absT_quaR_FoV",
+                )
             prior_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
             
             device = depth.device
@@ -341,13 +345,17 @@ class ZeroAggregator(Aggregator):
             extrinsics_selected = torch.index_select(extrinsics, dim=1, index=camera_idx_tensor)
             intrinsics_selected = torch.index_select(intrinsics, dim=1, index=camera_idx_tensor)
 
-            extrinsics_prior_normalized = self.normalize_extrinsics(extrinsics_selected)
-            pose_encoding = extri_intri_to_pose_encoding(
-                        extrinsics=extrinsics_prior_normalized,
-                        intrinsics=intrinsics_selected,
-                        image_size_hw=(H, W),
-                        pose_encoding_type="absT_quaR_FoV",
-            )
+            # [FIX / GEOM] Keep geometric normalization and pose encoding in fp32.
+            with torch.amp.autocast("cuda", enabled=False):
+                extrinsics_prior_normalized = self.normalize_extrinsics(
+                    extrinsics_selected.float()
+                )
+                pose_encoding = extri_intri_to_pose_encoding(
+                    extrinsics=extrinsics_prior_normalized,
+                    intrinsics=intrinsics_selected.float(),
+                    image_size_hw=(H, W),
+                    pose_encoding_type="absT_quaR_FoV",
+                )
             prior_camera_token = self.pose_embeddings[0](pose_encoding).view(B * camera_prior_length, C).unsqueeze(1)
             
             device = depth.device

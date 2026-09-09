@@ -19,6 +19,7 @@ NG=${NG:-2}
 EPOCH=${EPOCH:-2}
 SMOKE=${SMOKE:-0}
 EVAL_EPOCHS=${EVAL_EPOCHS:-last}
+BENCH_ROOT=${BENCH_ROOT:-outputs/bench}  # [LOG]
 
 declare -A CFG=(
     [C0]=configs/abl_C0_clean_control.py
@@ -84,6 +85,8 @@ if [ "$EVAL_EPOCHS" = "all" ]; then
     START_EPOCH=1
 fi
 
+VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
+
 for (( EP=START_EPOCH; EP<=EPOCH; EP++ )); do
     CK="outputs/${EXP[$C]}/checkpoint-epoch-${EP}/model.safetensors"
     if [ ! -f "$CK" ]; then
@@ -91,14 +94,23 @@ for (( EP=START_EPOCH; EP<=EPOCH; EP++ )); do
         exit 1
     fi
 
-    OUT="outputs/bench/abl"
+    OUT="$BENCH_ROOT/abl"
     if [ "$EP" -ne "$EPOCH" ]; then
-        OUT="outputs/epoch_evaluations/${EXP[$C]}/epoch-${EP}"
+        OUT="$BENCH_ROOT/../epoch_evaluations/${EXP[$C]}/epoch-${EP}"
     fi
 
+    EVAL_LOG="outputs/logs/${EXP[$C]}-epoch${EP}-eval_$(date +%Y%m%d_%H%M%S).log"
+
+    echo "Evaluating $C epoch $EP"
+    echo "Checkpoint: $CK"
+    echo "Output: $OUT"
+    echo "Log: $EVAL_LOG"
+
+    CUDA_VISIBLE_DEVICES="${VISIBLE_DEVICES%%,*}" \
     TAG="$C epoch${EP}" \
         bash vpggt/scripts/eval_suite.sh \
-        "$C" "$CK" "${FLG[$C]}" "$OUT"
+        "$C" "$CK" "${FLG[$C]}" "$OUT" \
+        2>&1 | tee "$EVAL_LOG"
 done
 
 echo "Training and evaluation finished."

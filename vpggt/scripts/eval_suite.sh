@@ -18,16 +18,24 @@ if [ "${SAVE_GLB:-0}" = "1" ]; then
 fi
 
 run() {
-    python eval/eval_prior_pose.py \
+    python -u eval/eval_prior_pose.py \
         --arch "$ARCH" \
         --ckpt "$CKPT" \
         --base_ckpt "$BASE" \
         --out_dir "$OUT" \
         --tag "${TAG:-}" \
+        --frames 10 \
+        --stride 3 \
+        --fps 10 \
+        --seed 4242 \
+        --max_scenes "${MAX_SCENES:-100}" \
+        --z_far 500 \
+        --depth_ratio 0 \
         "${EXTRA_FLAGS[@]}" \
         "${MEDIA_FLAGS[@]}" \
         "$@"
 }
+
 
 stress() {
     local -a common_args=("$@")
@@ -52,10 +60,18 @@ stress() {
 
 perenv() { for E in $V2/*/; do for D in Easy Hard; do R=$E$D; [ -d "$R" ] || continue; run --data_root $R --data_name "v2-$(basename $E)-$D" "$@"; done; done; }
 
+
 if [ "${NONE_ONLY:-0}" = "1" ]; then
-  run --data_root $V2 --data_name v2 --prior none --eval_depth --z_far 500 --dump_iters
-  stress --data_root $V2 --data_name v2 --prior none
-  perenv --prior none; exit 0
+  run --data_root "$V2" --data_name v2 --prior none --eval_depth --z_far 500 --dump_iters
+
+  if [ "${QUICK:-0}" = "1" ]; then
+    echo "QUICK vision-only evaluation done"
+    exit 0
+  fi
+
+  stress --data_root "$V2" --data_name v2 --prior none
+  perenv --prior none
+  exit 0
 fi
 
 echo "── A. V2 core window (10,3)"

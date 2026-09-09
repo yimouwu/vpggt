@@ -402,7 +402,7 @@ if __name__ == '__main__':
             )
             
             # Store original inputs for model
-            input_extrinsics = batch.get('extrinsic_prior', batch['extrinsic']).clone()  # [PRC] Noisy input; GT remains supervision.
+            input_extrinsics = batch['extrinsic_prior'].clone()
             input_depths = batch['depth'].clone()
             input_mask = batch['valid_mask'].clone()
             
@@ -431,6 +431,11 @@ if __name__ == '__main__':
                     else:
                         loss_details[key] = value
             
+            if not torch.isfinite(loss_dict['objective']).item():  # [FIX]
+                raise FloatingPointError(
+                    f"Non-finite objective: rank={accelerator.process_index}, "
+                    f"epoch={epoch}, microbatch={step}"
+                )
             # [FIX] Correct the last partial group; complete groups use factor 1.
             group_start = (step // accumulation_steps) * accumulation_steps
             group_size = min(accumulation_steps, actual_local_batches - group_start)
@@ -443,7 +448,15 @@ if __name__ == '__main__':
             # [FIX] Handle the epoch's final group in the same update block.
             last_batch = step + 1 == actual_local_batches
             if (step + 1) % accumulation_steps == 0 or last_batch:
-                accelerator.clip_grad_norm_(model.parameters(), cfg.get('max_grad_norm', 1.0))
+                # accelerator.clip_grad_norm_(model.parameters(), cfg.get('max_grad_norm', 1.0))
+                grad_norm = accelerator.clip_grad_norm_(
+                    model.parameters(), cfg.get('max_grad_norm', 1.0)
+                )
+                if not torch.isfinite(grad_norm).item():  # [FIX]
+                    raise FloatingPointError(
+                        f"Non-finite gradient norm: rank={accelerator.process_index}, "
+                        f"epoch={epoch}, microbatch={step}"
+                    )
                 
                 # Optimizer step
                 optimizer.step()
