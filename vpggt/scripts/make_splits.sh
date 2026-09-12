@@ -13,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-python - "$@" <<'PY'
+python -u - "$@" <<'PY'
 import argparse
 import hashlib
 import json
@@ -194,6 +194,8 @@ all_physical = set()
 
 # Validate ALL domains before changing any split.
 for name, root in ROOTS.items():
+    print(f"[scan] {name}: {root}; deep={args.deep}", flush=True)
+    checked_frames = 0
     catalog = discover(root)
     catalogs[name] = catalog
     train, test = [], []
@@ -207,6 +209,12 @@ for name, root in ROOTS.items():
             rgb, dep = associated_files(item["path"], camera_name)
             if args.deep:
                 deep_check(name, item["path"] / camera_name, rgb, dep)
+            checked_frames += 1
+            if args.deep and checked_frames % 500 == 0:
+                print(
+                    f"[deep] {name}: checked {checked_frames} frames",
+                    flush=True,
+                )
 
         row = {
             "sequence": rel,

@@ -18,7 +18,7 @@ import joblib
 import numpy as np
 from pathlib import Path
 
-from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
+from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory, scale_noise_profile
 
 # (annotation_dir, profile, fps) — platform-matched bindings:
 # TartanAir v1 = drone pure-inertial (uav_imu, calibrated to TartanAir-V2
@@ -35,9 +35,10 @@ DATASETS = [
 def process(annotation_dir: str, profile_key: str, fps: float,
             n_versions: int, seed_base: int, overwrite: bool):
     annotation_dir = Path(annotation_dir)
-    if not (annotation_dir / "extrinsics.joblib").exists():                 # ══ NEW: graceful skip ══
-        print(f"[missing cache] {annotation_dir} — run the dataset --build first")
-        return
+    if not (annotation_dir / "extrinsics.joblib").exists():
+        raise FileNotFoundError(
+            f"Missing training cache under {annotation_dir}; build it first."
+        )
     extr = joblib.load(annotation_dir / "extrinsics.joblib")
     seq_ranges = joblib.load(annotation_dir / "seq_ranges.joblib")
     profile = SENSOR_PROFILES[profile_key]
@@ -54,6 +55,10 @@ def process(annotation_dir: str, profile_key: str, fps: float,
                                             default_dt=1.0 / fps, rng=rng)
             for i in range(s, e):
                 noisy[i] = traj_noisy[i - s].astype(np.float32)
+        if any(pose is None for pose in noisy):
+            raise RuntimeError(
+                f"Sequence ranges do not cover the full cache: {annotation_dir}"
+            )
         joblib.dump(noisy, out_file)
         print(f"[gen] {out_file} (profile={profile_key}, {len(seq_ranges)} seqs)")
 

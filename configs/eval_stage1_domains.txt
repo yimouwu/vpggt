@@ -1,5 +1,4 @@
 # role name data_root noise_profile fps z_far has_imu png_depth_divisor
-# "-" means only the processed .npy depth contract is declared.
 
 dev v2 datasets/processed/tartanair_v2 inertial_consumer 10 500 1 -
 dev vkitti-eval datasets/splits/vkitti2_test odometric_wheel 10 655 0 100

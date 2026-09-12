@@ -74,7 +74,7 @@ Heading drift acts about the gravity axis (estimated from the trajectory); a per
 python vpggt/scripts/generate_noisy_priors.py --n_versions 5 [--overwrite]
 ```
 ```python
-from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
+from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory, scale_noise_profile
 c2w_noisy = corrupt_trajectory(c2w_gt, SENSOR_PROFILES["inertial_consumer"], default_dt=0.1, rng=rng)  # [N,4,4], time-ordered, metric
 ```
 TartanAir-V2 uses a **measurement-level** prior: `vpggt/datasets/utils/imu_dr.py` corrupts the shipped noise-free 100 Hz IMU

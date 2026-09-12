@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
 # Usage:
-#   EVAL_PART=core bash vpggt/scripts/eval_suite.sh ARCH CKPT "FLAGS" [OUT]
+#   bash vpggt/scripts/eval_suite.sh ARCH CKPT [FLAGS] [OUT]
 #
-# EVAL_PART:
-#   main   : Table-1-style matrix, including noisy level 1
-#   robust : extra noise levels + IMU diagnostics
-#            (level 1 reference is reused from main)
-#   core   : main + robust
-#   stress : window-length/stride diagnostics
-#   all    : core + stress
-#
-# RUN_TEST=0: evaluate manifest rows with role=dev
-# RUN_TEST=1: evaluate manifest rows with role=final only
-#
-# NONE_ONLY=1: vision-only model; no auxiliary-input rows.
-# AMP=0/1 applies the same precision policy to every window condition.
+# EVAL_PART=main|robust|core|stress|all
+# DRY_RUN=1 prints commands without running the evaluator.
+# RUN_TEST=0 selects dev; RUN_TEST=1 selects final.
+# NONE_ONLY=1 runs vision-only conditions.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-if (( $# < 2 )); then
+export PYTHONUNBUFFERED=1
+
+if (( $# < 2 || $# > 4 )); then
     echo "Usage: $0 ARCH CKPT [FLAGS] [OUT]" >&2
     exit 2
 fi
@@ -27,58 +20,165 @@ fi
 ARCH=$1
 CKPT=$2
 FLAGS=${3:-}
-OUT=${4:-outputs/bench/abl}
+OUT=${4:-outputs/bench_stage1_v35_r2/adhoc}
 
 BASE=${BASE:-checkpoints/OmniVGGT.safetensors}
 MANIFEST=${EVAL_MANIFEST:-configs/eval_stage1_domains.txt}
-PART=${EVAL_PART:-core}
+PART=${EVAL_PART:-main}
+DRY_RUN=${DRY_RUN:-0}
 NONE_ONLY=${NONE_ONLY:-0}
 AMP=${AMP:-0}
-
-# Compatibility with an explicitly supplied old QUICK=1.
-if [[ "${QUICK:-0}" == "1" && -z "${EVAL_PART+x}" ]]; then
-    PART=main
-    echo "QUICK=1 is treated as EVAL_PART=main."
-fi
+WPS=${WINDOWS_PER_SCENE:-10}
 
 case "$PART" in
     main|robust|core|stress|all) ;;
-    *)
-        echo "Invalid EVAL_PART=$PART" >&2
-        exit 2
-        ;;
+    *) echo "Invalid EVAL_PART=$PART" >&2; exit 2 ;;
 esac
+
+for value in "$DRY_RUN" "$NONE_ONLY" "$AMP"; do
+    case "$value" in
+        0|1) ;;
+        *) echo "DRY_RUN/NONE_ONLY/AMP must be 0 or 1." >&2; exit 2 ;;
+    esac
+done
 
 case "${RUN_TEST:-0}" in
     0) SCOPE=dev ;;
     1) SCOPE=final ;;
-    *)
-        echo "RUN_TEST must be 0 or 1." >&2
-        exit 2
-        ;;
+    *) echo "RUN_TEST must be 0 or 1." >&2; exit 2 ;;
 esac
 
-case "$NONE_ONLY" in
-    0|1) ;;
-    *) echo "NONE_ONLY must be 0 or 1." >&2; exit 2 ;;
-esac
-
-[[ -f "$CKPT" ]] || {
-    echo "Missing checkpoint: $CKPT" >&2
-    exit 1
-}
-[[ -f "$BASE" ]] || {
-    echo "Missing base checkpoint: $BASE" >&2
-    exit 1
-}
-[[ -f "$MANIFEST" ]] || {
-    echo "Missing evaluation manifest: $MANIFEST" >&2
-    exit 1
+[[ "$WPS" =~ ^[1-9][0-9]*$ ]] || {
+    echo "WINDOWS_PER_SCENE must be a positive integer." >&2
+    exit 2
 }
 
-EXTRA_FLAGS=()
+for file in "$CKPT" "$BASE" "$MANIFEST"; do
+    [[ -f "$file" ]] || {
+        echo "Missing file: $file" >&2
+        exit 1
+    }
+done
+
+echo "[suite] arch=$ARCH scope=$SCOPE part=$PART dry_run=$DRY_RUN"
+echo "[suite] manifest=$(realpath "$MANIFEST")"
+
+# Capture validated rows. A Python failure propagates through this assignment.
+ROWS=$(
+python -u - "$MANIFEST" "$SCOPE" "${MAX_SCENES:-}" <<'PY'
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+manifest, scope, max_arg = sys.argv[1:]
+profiles = {
+    "inertial_consumer", "inertial_handheld",
+    "odometric_wheel", "em_tracker",
+}
+
+if max_arg and not re.fullmatch(r"[1-9][0-9]*", max_arg):
+    raise SystemExit("MAX_SCENES must be a positive integer.")
+
+parsed = []
+seen_names = set()
+
+for line_number, raw in enumerate(
+    Path(manifest).read_text(encoding="utf-8-sig").splitlines(), 1
+):
+    text = raw.partition("#")[0].strip()
+    if not text:
+        continue
+
+    fields = text.split()
+    if len(fields) != 8:
+        raise SystemExit(
+            f"{manifest}:{line_number}: expected 8 fields, "
+            f"got {len(fields)}\n"
+            f"  content={raw!r}\n"
+            "  format: role name root profile fps z_far has_imu png_divisor"
+        )
+
+    role, name, root, profile, fps, zfar, imu, divisor = fields
+    prefix = f"{manifest}:{line_number}"
+
+    if role not in {"dev", "final"}:
+        raise SystemExit(f"{prefix}: invalid role={role}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise SystemExit(f"{prefix}: invalid dataset name={name}")
+    if (role, name) in seen_names:
+        raise SystemExit(f"{prefix}: duplicate role/name={role}/{name}")
+    seen_names.add((role, name))
+
+    if profile not in profiles:
+        raise SystemExit(f"{prefix}: unreviewed noise profile={profile}")
+    if imu not in {"0", "1"}:
+        raise SystemExit(f"{prefix}: has_imu must be 0 or 1")
+
+    try:
+        fps_value = float(fps)
+        zfar_value = float(zfar)
+        if not math.isfinite(fps_value) or fps_value <= 0:
+            raise ValueError("fps must be finite and positive")
+        if not math.isfinite(zfar_value) or zfar_value < 0:
+            raise ValueError("z_far must be finite and nonnegative")
+        if divisor != "-":
+            divisor_value = float(divisor)
+            if not math.isfinite(divisor_value) or divisor_value <= 0:
+                raise ValueError("PNG divisor must be finite and positive")
+    except ValueError as exc:
+        raise SystemExit(f"{prefix}: {exc}") from exc
+
+    parsed.append(fields)
+
+selected = [row for row in parsed if row[0] == scope]
+if not selected:
+    raise SystemExit(f"No {scope} rows in {manifest}")
+
+output = []
+for row in selected:
+    role, name, root, *_ = row
+    if not Path(root).is_dir():
+        raise SystemExit(f"{name}: missing data root: {root}")
+
+    print(f"[inventory] scanning {name}: {root}", file=sys.stderr, flush=True)
+
+    count = 0
+    physical_dirs = set()
+    for directory, dirs, files in os.walk(root, followlinks=True):
+        physical = os.path.realpath(directory)
+        if physical in physical_dirs:
+            raise SystemExit(f"Repeated directory or symlink cycle: {directory}")
+        physical_dirs.add(physical)
+
+        if any(filename.endswith("_cam.npz") for filename in files):
+            count += 1
+            dirs[:] = []
+
+    if count == 0:
+        raise SystemExit(f"{name}: no camera sequences under {root}")
+
+    limit = min(int(max_arg), count) if max_arg else count
+    output.append("\t".join(row + [str(count), str(limit)]))
+    print(
+        f"[manifest OK] {name}: available={count}, selected_max={limit}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+print("\n".join(output))
+PY
+)
+
+MODEL_FLAGS=()
 if [[ -n "$FLAGS" ]]; then
-    read -r -a EXTRA_FLAGS <<< "$FLAGS"
+    read -r -a MODEL_FLAGS <<< "$FLAGS"
+fi
+
+PRECISION_FLAGS=()
+if [[ "$AMP" == "1" ]]; then
+    PRECISION_FLAGS+=(--amp)
 fi
 
 MEDIA_FLAGS=()
@@ -89,15 +189,11 @@ if [[ "${SAVE_GLB:-0}" == "1" ]]; then
     MEDIA_FLAGS+=(--save_glb --visual_scenes "${VIS_SCENES:-1}")
 fi
 
-PRECISION_FLAGS=()
-case "$AMP" in
-    0) ;;
-    1) PRECISION_FLAGS+=(--amp) ;;
-    *) echo "AMP must be 0 or 1." >&2; exit 2 ;;
-esac
-
 mkdir -p "$OUT"
 COMMAND_LOG="$OUT/commands-${ARCH}-${SCOPE}-${PART}.log"
+cp "$MANIFEST" "$OUT/manifest-${ARCH}-${SCOPE}-${PART}.txt"
+
+NCALL=0
 
 run() {
     local -a cmd=(
@@ -105,111 +201,86 @@ run() {
         --arch "$ARCH"
         --ckpt "$CKPT"
         --base_ckpt "$BASE"
-        --out_dir "$OUT"
         --tag "${TAG:-}"
+        --out_dir "$OUT"
         --data_root "$DROOT"
         --data_name "$NAME"
+        --split_role "$SCOPE"
         --frames 10
         --stride 3
-        --fps "$FPS"
-        --seed 4242
+        --windows_per_scene "$WPS"
         --max_scenes "$LIMIT"
+        --fps "$FPS"
         --z_far "$ZF"
+        --seed "${EVAL_SEED:-4242}"
         --depth_ratio 0
         --eval_depth
         --dump_iters
-        --windows_per_scene "${WINDOWS_PER_SCENE:-10}"
-        --split_role "$SCOPE"
         "${DEPTH_FORMAT_FLAGS[@]}"
-        "${EXTRA_FLAGS[@]}"
+        "${MODEL_FLAGS[@]}"
         "${PRECISION_FLAGS[@]}"
         "${MEDIA_FLAGS[@]}"
         "$@"
     )
 
+    NCALL=$((NCALL + 1))
     {
         printf 'CMD '
         printf '%q ' "${cmd[@]}"
         printf '\n'
     } | tee -a "$COMMAND_LOG"
 
-    "${cmd[@]}"
+    if [[ "$DRY_RUN" == "0" ]]; then
+        "${cmd[@]}"
+    fi
 }
 
 main_table() {
-    echo "── $NAME: main table"
-
-    # --prior none must produce an empty camera-prior index.
-    # A single ratio argument avoids duplicate none invocations.
     run --prior none --ratios 1.0
 
     if [[ "$NONE_ONLY" == "1" ]]; then
-        return
+        return 0
     fi
 
-    # Supplied depth only.
-    for DR in 0.3 0.5 0.7 1.0; do
-        run --prior none --ratios 1.0 --depth_ratio "$DR"
+    local ratio
+    for ratio in 0.3 0.5 0.7 1.0; do
+        run --prior none --ratios 1.0 --depth_ratio "$ratio"
     done
 
-    # Camera intrinsics and poses use the same availability indices.
-    run --prior gt \
+    run --prior gt --ratios 0.3,0.5,0.7,1.0
+
+    run --prior noisy --profile "$PROFILE" --level 1.0 \
         --ratios 0.3,0.5,0.7,1.0
 
-    # Only camera poses are corrupted.
-    run --prior noisy \
-        --profile "$PROFILE" \
-        --level 1.0 \
-        --ratios 0.3,0.5,0.7,1.0
+    run --prior gt --ratios 1.0 --depth_ratio 1.0
 
-    # Full depth + full camera information.
-    run --prior gt \
-        --ratios 1.0 \
-        --depth_ratio 1.0
-
-    run --prior noisy \
-        --profile "$PROFILE" \
-        --level 1.0 \
-        --ratios 1.0 \
-        --depth_ratio 1.0
+    run --prior noisy --profile "$PROFILE" --level 1.0 \
+        --ratios 1.0 --depth_ratio 1.0
 }
 
 robustness_table() {
     if [[ "$NONE_ONLY" == "1" ]]; then
-        echo "── $NAME: reuse VGGT none reference from main."
-        return
+        echo "[reference] reuse vision-only row from main."
+        return 0
     fi
 
-    echo "── $NAME: noise severity"
-
-    # Level 1.0 is already present in main_table; do not duplicate it.
-    for LEVEL in 0.5 2.0 4.0; do
-        run --prior noisy \
-            --profile "$PROFILE" \
-            --level "$LEVEL" \
+    local level
+    for level in 0.5 2.0 4.0; do
+        run --prior noisy --profile "$PROFILE" --level "$level" \
             --ratios 1.0
     done
 
     if [[ "$HAS_IMU" == "1" ]]; then
-        echo "── $NAME: IMU-derived priors"
-
-        run --prior imu \
-            --spec clean \
-            --ratios 1.0
-
-        run --prior imu \
-            --spec mems_consumer \
-            --ratios 0.3,0.5,0.7,1.0
+        run --prior imu --spec clean --ratios 1.0
+        run --prior imu --spec mems_consumer --ratios 0.3,0.5,0.7,1.0
     fi
 }
 
 stress_table() {
-    local fs frames stride
+    local spec frames stride
 
-    echo "── $NAME: stress windows"
-
-    for fs in "2 3" "10 1" "10 5" "24 3" "24 5"; do
-        read -r frames stride <<< "$fs"
+    for spec in "2 3" "10 1" "10 5" "24 3" "24 5"; do
+        read -r frames stride <<< "$spec"
 
         run --frames "$frames" --stride "$stride" \
             --prior none --ratios 1.0
@@ -222,100 +293,36 @@ stress_table() {
             --prior gt --ratios 1.0
 
         run --frames "$frames" --stride "$stride" \
-            --prior noisy \
-            --profile "$PROFILE" \
-            --level 1.0 \
-            --ratios 1.0
+            --prior noisy --profile "$PROFILE" --level 1.0 --ratios 1.0
 
         if [[ "$HAS_IMU" == "1" ]]; then
             run --frames "$frames" --stride "$stride" \
-                --prior imu \
-                --spec mems_consumer \
-                --ratios 1.0
+                --prior imu --spec mems_consumer --ratios 1.0
         fi
     done
 }
 
-USED=0
-
-while read -r ROLE NAME DROOT PROFILE FPS ZF HAS_IMU EXTRA; do
-    [[ -z "${ROLE:-}" || "$ROLE" == \#* ]] && continue
-
-    case "$ROLE" in
-        dev|final) ;;
-        *)
-            echo "Invalid role in manifest: $ROLE" >&2
-            exit 2
-            ;;
-    esac
-
-    [[ "$ROLE" == "$SCOPE" ]] || continue
-
-    if [[ -n "${EXTRA:-}" || -z "${HAS_IMU:-}" || -z "${PNG_DIV:-}" ]]; then
-        echo "Malformed manifest row for ${NAME:-unknown}" >&2
-        exit 2
-    fi
-
-    case "$HAS_IMU" in
-        0|1) ;;
-        *) echo "Invalid has_imu for $NAME" >&2; exit 2 ;;
-    esac
-
-    [[ -d "$DROOT" ]] || {
-        echo "Missing evaluation root: $DROOT" >&2
-        exit 1
-    }
-
-    # Count available leaf sequences, following split symlinks.
-    AVAILABLE=$(
-        python - "$DROOT" <<'PY'
-import os
-import sys
-
-root = sys.argv[1]
-count = 0
-for _, _, files in os.walk(root, followlinks=True):
-    if any(name.endswith("_cam.npz") for name in files):
-        count += 1
-print(count)
-PY
-    )
-
-    if (( AVAILABLE == 0 )); then
-        echo "No camera sequences under $DROOT" >&2
-        exit 1
-    fi
-
-    LIMIT=${MAX_SCENES:-$AVAILABLE}
-    if [[ ! "$LIMIT" =~ ^[1-9][0-9]*$ ]]; then
-        echo "MAX_SCENES must be a positive integer." >&2
-        exit 2
-    fi
-
+while IFS=$'\t' read -r ROLE NAME DROOT PROFILE FPS ZF HAS_IMU PNG_DIV AVAILABLE LIMIT; do
     DEPTH_FORMAT_FLAGS=()
     if [[ "$PNG_DIV" != "-" ]]; then
         DEPTH_FORMAT_FLAGS=(--png_depth_divisor "$PNG_DIV")
     fi
 
-    USED=$((USED + 1))
-    echo "== role=$ROLE dataset=$NAME available=$AVAILABLE max_scenes=$LIMIT AMP=$AMP"
+    echo "== $NAME: available=$AVAILABLE max_scenes=$LIMIT windows_per_scene=$WPS"
 
     case "$PART" in
         main|core|all) main_table ;;
     esac
-
     case "$PART" in
         robust|core|all) robustness_table ;;
     esac
-
     case "$PART" in
         stress|all) stress_table ;;
     esac
-done < "$MANIFEST"
+done <<< "$ROWS"
 
-if (( USED == 0 )); then
-    echo "No $SCOPE datasets in $MANIFEST; nothing evaluated." >&2
-    exit 1
+if [[ "$DRY_RUN" == "1" ]]; then
+    echo "[DRY-RUN complete] scheduled $NCALL Python calls; no inference performed."
+else
+    echo "[evaluation complete] arch=$ARCH part=$PART calls=$NCALL out=$OUT"
 fi
-
-echo "Evaluation finished: arch=$ARCH role=$SCOPE part=$PART out=$OUT"

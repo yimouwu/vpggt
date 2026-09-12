@@ -1,0 +1,115 @@
+_wandb:
+    value:
+        cli_version: 0.28.0
+        e:
+            v6mgljc84yg9hs3k95e0tgg428r2ohat:
+                args:
+                    - --arch
+                    - omnivggt
+                    - --ckpt
+                    - checkpoints/OmniVGGT.safetensors
+                    - --base_ckpt
+                    - checkpoints/OmniVGGT.safetensors
+                    - --tag
+                    - OmniVGGT released weights; local adapter; PRC off; no additional training
+                    - --out_dir
+                    - outputs/bench_stage1_v35_r1/problem
+                    - --data_root
+                    - datasets/processed/tartanair_v2
+                    - --data_name
+                    - v2
+                    - --split_role
+                    - dev
+                    - --frames
+                    - "10"
+                    - --stride
+                    - "3"
+                    - --windows_per_scene
+                    - "10"
+                    - --max_scenes
+                    - "66"
+                    - --fps
+                    - "10"
+                    - --z_far
+                    - "500"
+                    - --seed
+                    - "4242"
+                    - --depth_ratio
+                    - "0"
+                    - --eval_depth
+                    - --dump_iters
+                    - --wandb
+                    - --save_glb
+                    - --visual_scenes
+                    - "1"
+                    - --prior
+                    - none
+                    - --ratios
+                    - "1.0"
+                codePath: eval/eval_prior_pose.py
+                codePathLocal: eval/eval_prior_pose.py
+                cpu_count: 88
+                cpu_count_logical: 176
+                cudaVersion: "13.0"
+                disk:
+                    /:
+                        total: "32212254720"
+                        used: "24360935424"
+                email: yimouwu@link.cuhk.edu.hk
+                executable: /root/autodl-tmp/conda-envs/vpggt/bin/python
+                git:
+                    commit: 3468f8f93f538159ccbc05841100c906cadff6b0
+                    remote: git@github.com:yimouwu/vpggt.git
+                gpu: NVIDIA H800 PCIe
+                gpu_count: 2
+                gpu_nvidia:
+                    - architecture: Hopper
+                      cudaCores: 14592
+                      memoryTotal: "85520809984"
+                      name: NVIDIA H800 PCIe
+                      uuid: GPU-eed8404a-7da3-2ecd-8be4-1caf7b079a88
+                    - architecture: Hopper
+                      cudaCores: 14592
+                      memoryTotal: "85520809984"
+                      name: NVIDIA H800 PCIe
+                      uuid: GPU-e2371ed9-8dae-887d-b322-10d26f0c01cc
+                host: autodl-container-b4de43b42c-c484b1ef
+                memory:
+                    total: "1081803927552"
+                os: Linux-5.15.0-78-generic-x86_64-with-glibc2.35
+                program: /root/autodl-tmp/vpggt/eval/eval_prior_pose.py
+                python: CPython 3.10.20
+                root: /root/autodl-tmp/vpggt
+                startedAt: "2026-09-10T13:21:10.998691Z"
+                writerId: v6mgljc84yg9hs3k95e0tgg428r2ohat
+        m:
+            - "1": checkpoint_step
+              "6":
+                - 3
+              "7": []
+            - "2": eval/*
+              "5": 1
+              "6":
+                - 1
+              "7": []
+        python_version: 3.10.20
+        t:
+            "1":
+                - 1
+                - 41
+                - 49
+                - 53
+            "2":
+                - 1
+                - 41
+                - 49
+                - 53
+            "3":
+                - 2
+                - 7
+                - 13
+                - 14
+            "4": 3.10.20
+            "5": 0.28.0
+            "12": 0.28.0
+            "13": linux-x86_64

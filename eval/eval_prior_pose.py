@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from vpggt.models.vpggt import VPGGT
 from vpggt.utils.pose_enc import pose_encoding_to_extri_intri
 from vpggt.utils.geometry import closed_form_inverse_se3
-from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory
+from vpggt.datasets.utils.sensor_noise import SENSOR_PROFILES, corrupt_trajectory, scale_noise_profile
 from vpggt.datasets.utils.imu_dr import IMU_SPECS, load_axis_map, window_dead_reckoning
 from vpggt.heads.head_act import activate_pose
 
@@ -700,10 +700,7 @@ def main():
 
         if args.prior == "noisy":
             if noise_cache_key != sid:
-                prof = {
-                    k: (v * args.level if isinstance(v, float) else v)
-                    for k, v in SENSOR_PROFILES[args.profile].items()
-                }
+                prof = scale_noise_profile(SENSOR_PROFILES[args.profile], args.level)
                 noise_rng = np.random.default_rng([args.seed, key, 1])
                 noise_cache = corrupt_trajectory(
                     c2w_gt.copy(),

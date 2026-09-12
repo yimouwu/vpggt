@@ -58,6 +58,7 @@ class EmbodiedScenes(BaseStereoViewDataset):
                  use_cache=False, dset='', include=(), exclude=(),
                  z_far=100, top_k=64,
                  prior_noisy_versions=(1, 2, 3, 4), prior_clean_prob=0.2,
+                 require_noisy_priors=False,
                  quick=False, verbose=False, *args, **kwargs):
         print(f'loading {self.DATASET_LABEL} dataset...')
         super().__init__(*args, **kwargs)
@@ -67,7 +68,10 @@ class EmbodiedScenes(BaseStereoViewDataset):
         self.z_far = z_far
         self.top_k = top_k
         self.verbose = verbose
-        self.prior_clean_prob = prior_clean_prob
+        self.prior_clean_prob = float(prior_clean_prob)
+        if not 0.0 <= self.prior_clean_prob <= 1.0:
+            raise ValueError("prior_clean_prob must lie in [0, 1]")
+        self.require_noisy_priors = bool(require_noisy_priors)
 
         self.all_rgb_paths, self.all_depth_paths = [], []
         self.all_extrinsic, self.all_intrinsic = [], []
@@ -84,10 +88,35 @@ class EmbodiedScenes(BaseStereoViewDataset):
             self.all_extrinsic = joblib.load(osp.join(d, 'extrinsics.joblib'))
             self.all_intrinsic = joblib.load(osp.join(d, 'intrinsics.joblib'))
             self.seq_ranges = joblib.load(osp.join(d, 'seq_ranges.joblib'))
-            for v in prior_noisy_versions:
+            
+            requested_versions = tuple(prior_noisy_versions)
+            missing_noisy = []
+
+            for v in requested_versions:
                 f = osp.join(d, f'noisy_extrinsics_v{v}.joblib')
-                if osp.exists(f):
-                    self.noisy_extrinsics[v] = joblib.load(f)
+                if not osp.isfile(f):
+                    missing_noisy.append(f)
+                    continue
+
+                values = joblib.load(f)
+                poses = np.asarray(values)
+
+                if poses.shape != (len(self.full_idxs), 4, 4):
+                    raise ValueError(
+                        f"Wrong noisy-prior shape: {f}: {poses.shape}"
+                    )
+                if not np.isfinite(poses).all():
+                    raise ValueError(f"Non-finite noisy priors: {f}")
+
+                self.noisy_extrinsics[v] = values
+
+            if self.require_noisy_priors and self.prior_clean_prob < 1.0:
+                if not requested_versions or missing_noisy:
+                    raise FileNotFoundError(
+                        "Required noisy priors are unavailable. "
+                        f"requested={requested_versions}, missing={missing_noisy}"
+                    )
+                    
             print('found %d frames in %s (noisy versions: %s)'
                   % (len(self.full_idxs), d, sorted(self.noisy_extrinsics)))
             return

@@ -210,3 +210,18 @@ def _corrupt_drift(c2w, profile, timestamps, default_dt, rng, distance_scaled, u
         T_noisy[:3, 3] = T_rel[:3, 3] + d_t
         out[k] = out[k - 1] @ T_noisy               # chain: coupled dead reckoning
     return out
+
+
+def scale_noise_profile(profile: dict, level: float) -> dict:
+    level = float(level)
+    if not np.isfinite(level) or level < 0:
+        raise ValueError("Noise level must be finite and nonnegative")
+
+    out = dict(profile)
+    for key in _SCALED_KEYS:
+        if key in out:
+            value = float(out[key])
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid noise parameter: {key}={value}")
+            out[key] = value * level
+    return out

@@ -153,8 +153,12 @@ if __name__ == '__main__':
     # [FIX] The final partial accumulation group also performs one update.
     if actual_local_batches == 0:
         raise RuntimeError("The prepared training dataloader is empty")
-    local_steps_per_epoch = math.ceil(actual_local_batches / gradient_accumulation_steps)
-    total_training_steps = cfg.get('num_train_epochs') * local_steps_per_epoch
+    local_steps_per_epoch = (
+        actual_local_batches // gradient_accumulation_steps
+    )
+    total_training_steps = (
+        cfg.get('num_train_epochs') * local_steps_per_epoch
+    )
     
     logger.info("Training steps calculation (AFTER Accelerate sharding):")
     logger.info(f"  World size: {world_size}")
@@ -162,7 +166,14 @@ if __name__ == '__main__':
     logger.info(f"  Gradient accumulation steps: {gradient_accumulation_steps}")
     logger.info(f"  Steps per epoch (per process): {local_steps_per_epoch}")
     logger.info(f"  Total training steps: {total_training_steps}")
-    logger.info(f"  Batches before prepare: {batches_before_prepare}")  # [LOG]
+    logger.info(f"  Batches before prepare: {batches_before_prepare}")  
+    tail_microbatches = actual_local_batches % gradient_accumulation_steps
+    logger.info(
+        f"  Upstream tail policy: remainder={tail_microbatches}; "
+        f"actual updates per full epoch="
+        f"{local_steps_per_epoch + int(tail_microbatches != 0)}; "
+        f"scheduler budget per epoch={local_steps_per_epoch}"
+    ) # [LOG]
     
     lr_scheduler = build_cosine_warmup_scheduler(
         optimizer=optimizer,
@@ -241,7 +252,7 @@ if __name__ == '__main__':
         "exp_name": cfg.get("exp_name"),
         "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "git": git_revision,
-        "recipe": "stage1-minimal-manual-accumulation",
+        "recipe": "stage1-upstream-update-r4",
         "base_ckpt": cfg.get("model_path"),
         "base_sha8": base_sha,
         "resumed_from": resume_path,
@@ -326,13 +337,17 @@ if __name__ == '__main__':
         model.train()
         
         # Set epoch for proper shuffling in distributed training
-        # [FIX] Keep access to the original dataset and sampler after prepare().
-        if hasattr(raw_dataset, 'set_epoch'):
-            raw_dataset.set_epoch(epoch)
-        if hasattr(raw_sampler, 'set_epoch'):
-            raw_sampler.set_epoch(epoch)
-        if hasattr(train_dataloader, 'set_epoch'):
-            train_dataloader.set_epoch(epoch)
+        if (
+            hasattr(train_dataloader, 'dataset')
+            and hasattr(train_dataloader.dataset, 'set_epoch')
+        ):
+            train_dataloader.dataset.set_epoch(epoch)
+
+        if (
+            hasattr(train_dataloader, 'sampler')
+            and hasattr(train_dataloader.sampler, 'set_epoch')
+        ):
+            train_dataloader.sampler.set_epoch(epoch)
         
         # [FIX] Distinguish microbatch position from optimizer-step position.
         microbatch_start = initial_microbatch if epoch == initial_epoch else 0
@@ -349,27 +364,17 @@ if __name__ == '__main__':
         if microbatch_start > 0:  # [FIX]
             logger.info(f"Skipping {microbatch_start} batches to resume within epoch {epoch + 1}")
 
-        # [FIX] begin
-        train_iter = (
-            accelerator.skip_first_batches(train_dataloader, microbatch_start)
-            if microbatch_start > 0 else train_dataloader
+        train_iter = itertools.islice(
+            train_dataloader,
+            microbatch_start,
+            None,
         )
-        if hasattr(train_iter, 'set_epoch'):
-            train_iter.set_epoch(epoch)
 
         images_since_log = 0
         time_last_log = time.time()
-        # [FIX] end
         
         # Training loop for this epoch
-        for step, batch in enumerate(train_iter, start=microbatch_start):  # [FIX]
-            # [FIX] Seed only the existing prior-selection RNG.
-            aggregator.prior_rng = np.random.default_rng([
-                cfg.get("seed", 42),
-                accelerator.process_index,
-                epoch,
-                step,
-            ])
+        for step, batch in enumerate(train_iter, start=microbatch_start):
 
             batch = merge_dicts(batch)
 
@@ -436,18 +441,13 @@ if __name__ == '__main__':
                     f"Non-finite objective: rank={accelerator.process_index}, "
                     f"epoch={epoch}, microbatch={step}"
                 )
-            # [FIX] Correct the last partial group; complete groups use factor 1.
-            group_start = (step // accumulation_steps) * accumulation_steps
-            group_size = min(accumulation_steps, actual_local_batches - group_start)
-            accelerator.backward(
-                loss_dict['objective'] * (accumulation_steps / group_size)
-            )
+
+            accelerator.backward(loss_dict['objective'])
             progress_bar.set_postfix(**loss_details)
             
             # Optimizer step with gradient accumulation
-            # [FIX] Handle the epoch's final group in the same update block.
             last_batch = step + 1 == actual_local_batches
-            if (step + 1) % accumulation_steps == 0 or last_batch:
+            if (step + 1) % accumulation_steps == 0:
                 # accelerator.clip_grad_norm_(model.parameters(), cfg.get('max_grad_norm', 1.0))
                 grad_norm = accelerator.clip_grad_norm_(
                     model.parameters(), cfg.get('max_grad_norm', 1.0)
@@ -458,16 +458,9 @@ if __name__ == '__main__':
                         f"epoch={epoch}, microbatch={step}"
                     )
                 
-                # Optimizer step
                 optimizer.step()
-                optimizer.zero_grad()
-
-                # [FIX] Do not advance the scheduler after a skipped update.
-                if accelerator.optimizer_step_was_skipped:
-                    logger.warning("Optimizer update skipped")
-                    continue
-
                 lr_scheduler.step()
+                optimizer.zero_grad()
                 
                 progress_bar.update(1)
                 global_step += 1
@@ -590,11 +583,26 @@ if __name__ == '__main__':
         
         progress_bar.close()
 
-        # [FIX] The final partial group was already updated inside the loop.
-        # Do not perform a second optimizer step here.
+        # Smoke stops only after a complete optimizer update.
+        # Do not apply another update after a mid-epoch smoke stop.
         if stop_training and step + 1 < actual_local_batches:
             logger.info(f"Stopped at max_steps={max_steps}")
             break
+
+        # Match the supplied upstream tail-update behavior.
+        # No extra rescaling of the remaining gradients.
+        if (step + 1) % accumulation_steps != 0:
+            logger.info(
+                f"Applying remaining gradients at end of epoch {epoch + 1}"
+            )
+            accelerator.clip_grad_norm_(
+                model.parameters(),
+                cfg.get('max_grad_norm', 1.0),
+            )
+            optimizer.step()
+            lr_scheduler.step()
+            optimizer.zero_grad()
+            global_step += 1
         
         logger.info("=" * 60)
         logger.info(f"Epoch {epoch + 1} completed - Global step: {global_step}")

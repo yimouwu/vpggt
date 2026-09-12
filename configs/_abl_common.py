@@ -137,7 +137,9 @@ train_samples = {
 
 _common = (
     f"use_cache=True, top_k=64, aug_crop=16, resolution={resolution}, "
-    f"transform=ColorJitter, seed=985, prior_clean_prob={prior_clean_prob}"
+    f"transform=ColorJitter, seed=985, "
+    f"prior_clean_prob={prior_clean_prob}, "
+    "prior_noisy_versions=(1, 2, 3, 4), require_noisy_priors=True"
 )
 
 train_dataset = (
