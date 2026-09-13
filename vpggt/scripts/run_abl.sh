@@ -66,11 +66,6 @@ case "$PART" in
     *) echo "Invalid EVAL_PART=$PART" >&2; exit 2 ;;
 esac
 
-if [[ "$SMOKE" == "1" && "$EVAL_ONLY" == "1" ]]; then
-    echo "EVAL_ONLY is for saved formal epoch checkpoints, not smoke." >&2
-    exit 2
-fi
-
 if [[ "$EVAL_ONLY" == "1" ]]; then
     DO_EVAL=1
 fi
@@ -134,18 +129,30 @@ if (
 
 if smoke == "1":
     limit = cfg.get("max_steps")
-    if not isinstance(limit, int) or limit < 1:
-        raise SystemExit("Smoke requires a positive integer max_steps")
+
+    if limit is not None and (
+        type(limit) is not int or limit < 1
+    ):
+        raise SystemExit(
+            "Smoke max_steps must be None or a positive integer"
+        )
+
     if not cfg.get("save_final_checkpoint", True):
-        raise SystemExit("Smoke requires save_final_checkpoint=True")
+        raise SystemExit(
+            "Smoke requires save_final_checkpoint=True"
+        )
+
 elif do_eval == "1":
     if cfg.get("max_steps") is not None:
         raise SystemExit(
             "Automatic epoch evaluation requires max_steps=None. "
             "For step-limited runs, evaluate final_checkpoint explicitly."
         )
+
     if not cfg.get("save_each_epoch", True):
-        raise SystemExit("Epoch evaluation requires save_each_epoch=True")
+        raise SystemExit(
+            "Epoch evaluation requires save_each_epoch=True"
+        )
 
 print(exp_name)
 print(save_dir)
@@ -215,14 +222,14 @@ if [[ "$SMOKE" == "1" ]]; then
             exit 1
         }
 
-        echo "[smoke] Checkpoint reload check; not a benchmark."
+        echo "[smoke] Reload + main-condition execution check; not a benchmark."
 
         CUDA_VISIBLE_DEVICES="$EVAL_GPU" \
         DRY_RUN=0 RUN_TEST=0 \
-        EVAL_PART=main NONE_ONLY=1 \
-        WINDOWS_PER_SCENE=1 MAX_SCENES=1 \
+        EVAL_PART=main NONE_ONLY=0 \
+        WINDOWS_PER_SCENE=10 MAX_SCENES=1 \
         AMP=0 WANDB_EVAL=0 SAVE_GLB=0 \
-        TAG="$C smoke checkpoint reload; not benchmark" \
+        TAG="$C smoke; main conditions; limited scenes; not benchmark" \
             bash vpggt/scripts/eval_suite.sh \
             "$ARCH" "$CK_DIR/model.safetensors" "$FLAGS" "$OUT" \
             2>&1 | tee "outputs/logs/${EXP}-reload_${STAMP}.log"
