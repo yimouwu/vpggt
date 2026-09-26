@@ -40,6 +40,7 @@ from train_utils import (
     build_optimizer,
     build_loss_criterion,
 )
+from vpggt.heads.scale_head import metric_sample_flag
 
 logger = get_logger(__name__, log_level="INFO")
 
@@ -67,6 +68,19 @@ if __name__ == '__main__':
     # ======================================================
     # Parse configuration
     cfg = parse_configs()
+
+    enable_scale = bool(cfg.get("enable_scale", False))
+    scale_recipe = "prc-scale-tail-token-v1"
+
+    if enable_scale:
+        if not cfg.get("use_prior_init", False):
+            raise ValueError("Scale training must retain C2 PRC")
+
+        if cfg.get("metric_unit") != "m":
+            raise ValueError(
+                "This scale recipe requires metric quantities converted to meters"
+            )
+
     save_dir, logging_dir = setup_directories(cfg)
     
     accelerator_project_config = ProjectConfiguration(
@@ -147,17 +161,26 @@ if __name__ == '__main__':
     # NOW calculate training steps based on ACTUAL sharded dataloader
     # After prepare(), len(train_dataloader) returns the LOCAL length for this process
     world_size = accelerator.num_processes
-    gradient_accumulation_steps = accelerator.gradient_accumulation_steps  # [FIX]
+    gradient_accumulation_steps = accelerator.gradient_accumulation_steps
     actual_local_batches = len(train_dataloader)
 
-    # [FIX] The final partial accumulation group also performs one update.
     if actual_local_batches == 0:
         raise RuntimeError("The prepared training dataloader is empty")
+
+    if enable_scale and (
+        actual_local_batches % gradient_accumulation_steps != 0
+    ):
+        raise RuntimeError(
+            "SCALE requires complete accumulation groups: "
+            f"local_batches={actual_local_batches}, "
+            f"accumulation={gradient_accumulation_steps}"
+        )
+
     local_steps_per_epoch = (
         actual_local_batches // gradient_accumulation_steps
     )
     total_training_steps = (
-        cfg.get('num_train_epochs') * local_steps_per_epoch
+        cfg.get("num_train_epochs") * local_steps_per_epoch
     )
     
     logger.info("Training steps calculation (AFTER Accelerate sharding):")
@@ -211,6 +234,11 @@ if __name__ == '__main__':
             "use_prior_init": bool(cfg.get("use_prior_init", False)),
             "local_batches_per_epoch": actual_local_batches,
         }
+        if enable_scale:
+            expected.update({
+                "enable_scale": True,
+                "scale_recipe": scale_recipe,
+            })
         for key, value in expected.items():
             if saved_state.get(key) != value:
                 raise ValueError(
@@ -272,6 +300,23 @@ if __name__ == '__main__':
         "steps_per_epoch": local_steps_per_epoch,
         "train_dataset": cfg.get("train_dataset"),
     }
+    
+    if enable_scale:
+        meta["recipe"] = scale_recipe
+        meta["flags"]["enable_scale"] = True
+        meta["flags"]["scale_token_position"] = "global_tail"
+        meta["flags"]["scale_conditioning"] = "zero_init_optional_encoder"
+
+        meta["scale_training"] = {
+            "initialization": "C2_weights_only",
+            "metric_unit": cfg.get("metric_unit"),
+            "loss": "detached_balanced_log_ratio_l1",
+            "loss_weight": cfg.get("scale_loss_weight", 1.0),
+            "lr_old_backbone": cfg.get("lr"),
+            "lr_image_encoder": cfg.get("lr_patch_embed"),
+            "lr_scale": cfg.get("lr_scale"),
+            "num_train_epochs": cfg.get("num_train_epochs"),
+        }
 
     if accelerator.is_main_process:
         with open(meta_path, "w") as f:
@@ -308,7 +353,6 @@ if __name__ == '__main__':
     global_step = initial_step
     accumulation_steps = gradient_accumulation_steps  # [FIX] One accumulation count.
 
-    # [FIX / LOG] begin
     aggregator = accelerator.unwrap_model(model).aggregator
     optimizer.zero_grad()
     stop_training = False
@@ -324,7 +368,12 @@ if __name__ == '__main__':
         "use_prior_init": bool(cfg.get("use_prior_init", False)),
         "local_batches_per_epoch": actual_local_batches,
     }
-    # [FIX / LOG] end
+    
+    if enable_scale:
+        train_state.update({
+            "enable_scale": True,
+            "scale_recipe": scale_recipe,
+        })
     
     for epoch in range(initial_epoch, cfg.get('num_train_epochs')):
         if max_steps is not None and global_step >= max_steps:  # [LOG] Smoke-run limit.
@@ -397,52 +446,125 @@ if __name__ == '__main__':
                 logged_batch_shape = True
             # [LOG] end
             
-            # Normalize camera extrinsics and points for loss computation
-            new_extrinsics, _, new_world_points, new_depths = normalize_camera_extrinsics_and_points_batch(
-                extrinsics=batch['extrinsic'],
-                cam_points=None,
-                world_points=batch['world_points'],
-                depths=batch['depth'],
-                point_masks=batch['valid_mask'],
+            # Save the original model inputs BEFORE GT normalization.
+            input_extrinsics = batch["extrinsic_prior"].clone()
+            input_depths = batch["depth"].clone()
+            input_mask = batch["valid_mask"].clone()
+
+            if enable_scale:
+                B = batch["images"].shape[0]
+                device = batch["images"].device
+
+                # These metric GT tensors are used ONLY by the loss.
+                batch["metric_extrinsic"] = (
+                    batch["extrinsic"].detach().float().clone()
+                )
+                batch["metric_depth"] = (
+                    batch["depth"].detach().float().clone()
+                )
+                batch["metric_valid_mask"] = (
+                    batch["valid_mask"].detach().bool().clone()
+                )
+
+                batch["metric_scale_valid"] = metric_sample_flag(
+                    batch.get(
+                        "is_metric_scale",
+                        cfg.get("metric_gt_is_metric", False),
+                    ),
+                    B,
+                    device,
+                )
+
+            new_extrinsics, _, new_world_points, new_depths = (
+                normalize_camera_extrinsics_and_points_batch(
+                    extrinsics=batch["extrinsic"],
+                    cam_points=None,
+                    world_points=batch["world_points"],
+                    depths=batch["depth"],
+                    point_masks=batch["valid_mask"],
+                )
             )
-            
-            # Store original inputs for model
-            input_extrinsics = batch['extrinsic_prior'].clone()
-            input_depths = batch['depth'].clone()
-            input_mask = batch['valid_mask'].clone()
-            
-            # Update batch with normalized values for loss computation
-            batch['extrinsic'] = new_extrinsics
-            batch['world_points'] = new_world_points
-            batch['depth'] = new_depths
-            
-            # Forward pass
+
+            batch["extrinsic"] = new_extrinsics
+            batch["world_points"] = new_world_points
+
+            if enable_scale and new_depths.ndim == 5:
+                if new_depths.shape[-1] != 1:
+                    raise ValueError("Unexpected normalized depth shape")
+                new_depths = new_depths[..., 0]
+
+            batch["depth"] = new_depths
+
             inputs = {
-                'images': batch['images'],
-                'extrinsics': input_extrinsics,
-                'intrinsics': batch['intrinsic'],
-                'depth': input_depths,
-                'mask': input_mask
+                "images": batch["images"],
+                "extrinsics": input_extrinsics,
+                "intrinsics": batch["intrinsic"],
+                "depth": input_depths,
+                "mask": input_mask,
             }
-            predictions = model(**inputs, num_iterations=camera_iterations)  # [K]
-            
-            # Compute loss
-            loss_details = {}
-            with torch.amp.autocast('cuda', enabled=False):
+
+            if enable_scale:
+                inputs["pose_is_metric"] = batch.get(
+                    "pose_prior_is_metric",
+                    cfg.get("pose_prior_is_metric", False),
+                )
+                inputs["depth_is_metric"] = batch.get(
+                    "depth_prior_is_metric",
+                    cfg.get("depth_prior_is_metric", False),
+                )
+
+            predictions = model(
+                **inputs,
+                num_iterations=camera_iterations,
+            )
+
+            with torch.amp.autocast("cuda", enabled=False):
                 loss_dict = train_criterion(predictions, batch)
-                for key, value in loss_dict.items():
-                    if isinstance(value, torch.Tensor):
-                        loss_details[key] = value.detach().item()
-                    else:
-                        loss_details[key] = value
-            
-            if not torch.isfinite(loss_dict['objective']).item():  # [FIX]
+
+            if enable_scale:
+                availability = predictions["scale_prior_valid"].bool()
+
+                loss_dict["scale_input_pose_fraction"] = (
+                    availability[:, 0].float().mean()
+                )
+                loss_dict["scale_input_depth_fraction"] = (
+                    availability[:, 1].float().mean()
+                )
+                loss_dict["scale_input_none_fraction"] = (
+                    (~availability.any(dim=1)).float().mean()
+                )
+
+                scale = predictions["metric_scaling_factor"]
+                finite = (
+                    torch.isfinite(loss_dict["objective"]).all()
+                    & torch.isfinite(scale).all()
+                    & (scale > 0).all()
+                )
+
+                # Local check only: no extra distributed collective.
+                if not finite.item():
+                    raise FloatingPointError(
+                        "Non-finite objective or invalid metric scale: "
+                        f"rank={accelerator.process_index}, "
+                        f"epoch={epoch}, microbatch={step}"
+                    )
+
+            elif not torch.isfinite(loss_dict["objective"]).item():
                 raise FloatingPointError(
-                    f"Non-finite objective: rank={accelerator.process_index}, "
+                    f"Non-finite objective: "
+                    f"rank={accelerator.process_index}, "
                     f"epoch={epoch}, microbatch={step}"
                 )
 
-            accelerator.backward(loss_dict['objective'])
+            accelerator.backward(loss_dict["objective"])
+
+            loss_details = {}
+            for key, value in loss_dict.items():
+                if isinstance(value, torch.Tensor):
+                    loss_details[key] = value.detach().item()
+                else:
+                    loss_details[key] = value
+
             progress_bar.set_postfix(**loss_details)
             
             # Optimizer step with gradient accumulation
@@ -525,7 +647,16 @@ if __name__ == '__main__':
                     
                     try:
                         with torch.no_grad():
-                            predictions_0 = select_first_batch(predictions)
+                            visual_predictions = predictions
+                            if enable_scale:
+                                visual_predictions = (
+                                    accelerator.unwrap_model(model).to_metric(
+                                        predictions
+                                    )
+                                )
+                            predictions_0 = select_first_batch(
+                                visual_predictions
+                            )
                             get_world_points_from_depth(predictions_0)
                             
                             glbscene = predictions_to_glb(

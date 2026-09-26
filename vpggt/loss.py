@@ -8,7 +8,12 @@ import torch
 import torch.nn.functional as F
 
 from dataclasses import dataclass
-from vpggt.utils.pose_enc import extri_intri_to_pose_encoding
+from vpggt.utils.pose_enc import (
+    extri_intri_to_pose_encoding,
+    pose_encoding_to_extri_intri,
+)
+from vpggt.heads.scale_head import metric_sample_flag
+import torch.distributed as dist
 from vpggt.utils.general import check_and_fix_inf_nan
 from math import ceil, floor
 
@@ -31,7 +36,7 @@ class MultitaskLoss(torch.nn.Module):
         self.depth = depth
         self.point = point
         self.track = track
-        # self.scale = scale
+        self.scale = scale
 
     def forward(self, predictions, batch) -> torch.Tensor:
         """
@@ -70,12 +75,23 @@ class MultitaskLoss(torch.nn.Module):
             total_loss = total_loss + point_loss
             loss_dict.update(point_loss_dict)
             
-        # metric-scale readout, L1 in log space against the metric/normalized gauge ratio
-        # if "scale_log" in predictions and self.scale is not None and "scale_log" in batch:
-        #     loss_scale = (predictions["scale_log"] - batch["scale_log"].to(predictions["scale_log"].dtype)).abs().mean()
-        #     total_loss = total_loss + loss_scale * self.scale["weight"]
-        #     loss_dict["loss_scale"] = loss_scale
-        
+        # metric-scale
+        if self.scale is not None:
+            if "scale_log" not in predictions:
+                raise KeyError(
+                    "Scale loss is enabled but model has no scale_log output"
+                )
+            scale_loss_dict = compute_scale_loss(
+                predictions,
+                batch,
+                **self.scale,
+            )
+            total_loss = (
+                total_loss
+                + self.scale["weight"] * scale_loss_dict["loss_scale"]
+            )
+            loss_dict.update(scale_loss_dict)
+
         loss_dict["objective"] = total_loss
 
         return loss_dict
@@ -678,3 +694,266 @@ def torch_quantile(
         return out.squeeze(dim)
 
     return out
+
+
+@torch.no_grad()
+def build_scale_target(
+    predictions,
+    batch,
+    min_depth_pixels=100,
+    eps=1e-6,
+):
+    """
+    Build a detached target from the ACTUAL final depth/pose predictions.
+
+    Input-prior availability is deliberately NOT used here.
+    """
+    B = predictions["scale_log"].shape[0]
+    device = predictions["scale_log"].device
+
+    log_depth_scale = torch.zeros(B, device=device)
+    log_pose_scale = torch.zeros(B, device=device)
+
+    depth_valid = torch.zeros(
+        B, device=device, dtype=torch.bool
+    )
+    pose_valid = torch.zeros(
+        B, device=device, dtype=torch.bool
+    )
+
+    metric_valid = metric_sample_flag(
+        batch["metric_scale_valid"],
+        B,
+        device,
+    )
+
+    if "depth" in predictions:
+        predicted_depth = predictions["depth"].detach().float()
+        target_depth = batch["metric_depth"].detach().float()
+        target_mask = batch["metric_valid_mask"].bool()
+
+        if predicted_depth.ndim == 5:
+            predicted_depth = predicted_depth[..., 0]
+        if target_depth.ndim == 5:
+            target_depth = target_depth[..., 0]
+
+        if (
+            predicted_depth.shape != target_depth.shape
+            or target_depth.shape != target_mask.shape
+        ):
+            raise ValueError("Scale depth target shapes do not match")
+
+        valid_pixels = (
+            target_mask
+            & torch.isfinite(predicted_depth)
+            & torch.isfinite(target_depth)
+            & (predicted_depth > eps)
+            & (target_depth > eps)
+        )
+
+        for b in range(B):
+            selected = valid_pixels[b]
+            pred_values = predicted_depth[b][selected]
+            gt_values = target_depth[b][selected]
+
+            if pred_values.numel() < min_depth_pixels:
+                continue
+
+            log_depth_scale[b] = (
+                gt_values.log() - pred_values.log()
+            ).median()
+            depth_valid[b] = True
+
+    if "pose_enc" in predictions:
+        pose = predictions["pose_enc"].detach().float()
+        S = pose.shape[1]
+
+        if S >= 2:
+            quaternion_norm = pose[..., 3:7].norm(dim=-1)
+
+            predicted_frame_valid = (
+                torch.isfinite(pose[..., :7]).all(dim=-1)
+                & torch.isfinite(quaternion_norm)
+                & (quaternion_norm > eps)
+            )
+
+            # VGGT uses scalar-last XYZW quaternions.
+            replacement_pose = torch.zeros_like(pose)
+            replacement_pose[..., 6] = 1.0
+
+            safe_pose = torch.where(
+                predicted_frame_valid[..., None],
+                pose,
+                replacement_pose,
+            )
+
+            predicted_extrinsics, _ = pose_encoding_to_extri_intri(
+                safe_pose,
+                image_size_hw=batch["images"].shape[-2:],
+                build_intrinsics=False,
+            )
+
+            target_extrinsics = (
+                batch["metric_extrinsic"]
+                .detach()
+                .float()[..., :3, :]
+            )
+
+            if target_extrinsics.shape != (B, S, 3, 4):
+                raise ValueError("Invalid metric extrinsic target shape")
+
+            target_frame_valid = torch.isfinite(
+                target_extrinsics
+            ).all(dim=(-1, -2))
+
+            predicted_centers = -torch.matmul(
+                predicted_extrinsics[..., :3, :3].transpose(-1, -2),
+                predicted_extrinsics[..., :3, 3:4],
+            ).squeeze(-1)
+
+            target_centers = -torch.matmul(
+                target_extrinsics[..., :3, :3].transpose(-1, -2),
+                target_extrinsics[..., :3, 3:4],
+            ).squeeze(-1)
+
+            pair_i, pair_j = torch.triu_indices(
+                S,
+                S,
+                offset=1,
+                device=device,
+            )
+
+            predicted_baselines = (
+                predicted_centers[:, pair_i]
+                - predicted_centers[:, pair_j]
+            ).norm(dim=-1)
+
+            target_baselines = (
+                target_centers[:, pair_i]
+                - target_centers[:, pair_j]
+            ).norm(dim=-1)
+
+            frame_valid = (
+                predicted_frame_valid & target_frame_valid
+            )
+
+            pair_valid = (
+                frame_valid[:, pair_i]
+                & frame_valid[:, pair_j]
+                & torch.isfinite(predicted_baselines)
+                & torch.isfinite(target_baselines)
+                & (predicted_baselines > eps)
+                & (target_baselines > eps)
+            )
+
+            for b in range(B):
+                selected = pair_valid[b]
+
+                pred_values = predicted_baselines[b][selected]
+                gt_values = target_baselines[b][selected]
+
+                if pred_values.numel() == 0:
+                    continue
+
+                log_pose_scale[b] = (
+                    gt_values.log() - pred_values.log()
+                ).median()
+                pose_valid[b] = True
+
+    depth_valid &= metric_valid
+    pose_valid &= metric_valid
+
+    modality_count = (
+        depth_valid.float() + pose_valid.float()
+    )
+
+    target_log = (
+        log_depth_scale * depth_valid.float()
+        + log_pose_scale * pose_valid.float()
+    ) / modality_count.clamp_min(1)
+
+    return {
+        "target_log": target_log,
+        "valid": modality_count > 0,
+        "log_depth": log_depth_scale,
+        "log_pose": log_pose_scale,
+        "depth_valid": depth_valid,
+        "pose_valid": pose_valid,
+    }
+
+
+def compute_scale_loss(
+    predictions,
+    batch,
+    min_depth_pixels=100,
+    eps=1e-6,
+    **kwargs,
+):
+    target = build_scale_target(
+        predictions,
+        batch,
+        min_depth_pixels=min_depth_pixels,
+        eps=eps,
+    )
+
+    predicted_log = predictions["scale_log"].float()
+    valid = target["valid"]
+    error = (predicted_log - target["target_log"]).abs()
+
+    masked_error = torch.where(
+        valid,
+        error,
+        torch.zeros_like(error),
+    )
+    local_loss_sum = masked_error.sum()
+
+    both_valid = target["depth_valid"] & target["pose_valid"]
+    modality_gap = (
+        target["log_depth"] - target["log_pose"]
+    ).abs()
+
+    statistics = torch.stack(
+        [
+            valid.float().sum(),
+            masked_error.detach().sum(),
+            torch.where(
+                valid,
+                target["target_log"],
+                torch.zeros_like(target["target_log"]),
+            ).sum(),
+            torch.where(
+                both_valid,
+                modality_gap,
+                torch.zeros_like(modality_gap),
+            ).sum(),
+            both_valid.float().sum(),
+            target["depth_valid"].float().sum(),
+            target["pose_valid"].float().sum(),
+        ]
+    ).detach()
+
+    world_size = 1
+    if dist.is_available() and dist.is_initialized():
+        world_size = dist.get_world_size()
+        dist.all_reduce(statistics, op=dist.ReduceOp.SUM)
+
+    global_count = statistics[0].clamp_min(1)
+
+    # DDP averages gradients over ranks.
+    # This yields a valid-sample mean for each distributed microbatch.
+    loss_scale = (
+        local_loss_sum * world_size / global_count
+    )
+
+    return {
+        "loss_scale": loss_scale,
+        "scale_loss_report": statistics[1] / global_count,
+        "scale_target_log_mean": statistics[2] / global_count,
+        "scale_depth_pose_gap": (
+            statistics[3] / statistics[4].clamp_min(1)
+        ),
+        "scale_both_target_count": statistics[4],
+        "scale_depth_target_count": statistics[5],
+        "scale_pose_target_count": statistics[6],
+        "scale_supervised_samples": statistics[0],
+    }

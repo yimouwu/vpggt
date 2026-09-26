@@ -127,9 +127,15 @@ C3 = "datasets/splits/c3vd_train"
 C3_ANN = "datasets/annotations/c3vd_train"
 
 # Logical sampling budgets, NOT upper bounds on raw frame indices.
-# Proposed expanded budget; confirm runtime before launching C1/C2.
+#
+# Three-GPU Stage-1 recipe:
+#   95,004 logical samples / epoch
+#   95,004 / 3 ranks / 4 accumulation = 7,917 updates / epoch
+#
+# Compared with the previous 95,000 budget:
+#   TarTanAir receives +4 logical samples for full-update alignment.
 train_samples = {
-    "tartanair_v1": 70_000,
+    "tartanair_v1": 70_004,
     "vkitti2": 13_000,
     "tum": 4_000,
     "c3vd": 8_000,

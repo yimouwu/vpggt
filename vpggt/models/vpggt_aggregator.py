@@ -10,6 +10,10 @@ from vpggt.utils.pose_enc import extri_intri_to_pose_encoding
 from torch.utils.checkpoint import checkpoint
 from vpggt.utils.geometry import closed_form_inverse_se3
 from vpggt.models.aggregator import Aggregator, slice_expand_and_flatten
+from vpggt.heads.scale_head import (
+    ScaleEncoder,
+    metric_sample_flag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +41,8 @@ class ZeroAggregator(Aggregator):
                  qk_norm=True, 
                  rope_freq=100, 
                  init_values=0.01,
-                 enable_checkpoint=True):
+                 enable_checkpoint=True,
+                 enable_scale=False):
         super().__init__(img_size, 
                          patch_size, 
                          embed_dim, 
@@ -87,52 +92,139 @@ class ZeroAggregator(Aggregator):
         self.prior_rng = None
         self.prior_stats = dict(calls=0, S=0, cam_empty=0, cam_frames=0, dep_empty=0, dep_frames=0)
         
+        self.enable_scale = bool(enable_scale)
+
+        if self.enable_scale:
+            if list(self.aa_order) != ["frame", "global"]:
+                raise ValueError(
+                    "The scale-token implementation requires "
+                    "aa_order=['frame', 'global']"
+                )
+
+            self.scale_encoder = ScaleEncoder(dim=embed_dim)
+        
     def _match_dtype(self, x, reference):
         return x.to(dtype=reference.dtype, device=reference.device)
     
-    def normalize_extrinsics(self, extrinsics):
+    def normalize_extrinsics(self, extrinsics, return_scale=False):
         B, S, _, _ = extrinsics.shape
         device = extrinsics.device
+
         extrinsics_homog = torch.cat(
             [
                 extrinsics,
-                torch.zeros((B, S, 1, 4), device=device),
+                torch.zeros(
+                    (B, S, 1, 4),
+                    device=device,
+                    dtype=extrinsics.dtype,
+                ),
             ],
             dim=-2,
         )
         extrinsics_homog[:, :, -1, -1] = 1.0
-        first_cam_extrinsic_inv = closed_form_inverse_se3(extrinsics_homog[:, 0])
-        new_extrinsics = torch.matmul(extrinsics_homog, first_cam_extrinsic_inv.unsqueeze(1))  # (B,N,4,4)
-        
-        if S > 1:
-            cam_centers = new_extrinsics[:, :, :3, 3]  # (B, S, 3)
-            ref_cam = cam_centers[:, 0:1, :]  # (B,1,3)
-            rel_distances = torch.norm(cam_centers - ref_cam, dim=-1)[:,1:]  # (B, S)
-            scale = rel_distances.mean(dim=1, keepdim=True).clamp(min=1e-6)  # (B, 1)
-            new_extrinsics[:, :, :3, 3] /= scale.unsqueeze(-1)
-        return new_extrinsics[:, :, :3]
-    
-    def normalize_depth(self, depth, mask, eps=1e-8):
-        """
-        depth: [B, V, H, W, 1]
-        mask:  [B, V, H, W]
-        """
-        assert depth.shape[:4] == mask.shape, "mask and depth must have the same first four dimensions"
 
-        B, V, H, W, _ = depth.shape
+        first_cam_extrinsic_inv = closed_form_inverse_se3(
+            extrinsics_homog[:, 0]
+        )
+        new_extrinsics = torch.matmul(
+            extrinsics_homog,
+            first_cam_extrinsic_inv.unsqueeze(1),
+        )
+
+        factor = extrinsics.new_ones(B)
+        observable = torch.zeros(
+            B,
+            device=device,
+            dtype=torch.bool,
+        )
+
+        if S > 1:
+            translations = new_extrinsics[:, :, :3, 3]
+            reference_translation = translations[:, 0:1, :]
+
+            relative_distances = torch.norm(
+                translations - reference_translation,
+                dim=-1,
+            )[:, 1:]
+
+            raw_scale = relative_distances.mean(
+                dim=1,
+                keepdim=True,
+            )
+            scale = raw_scale.clamp(min=1e-6)
+
+            new_extrinsics[:, :, :3, 3] /= scale.unsqueeze(-1)
+
+            factor = scale[:, 0]
+            observable = (
+                torch.isfinite(raw_scale[:, 0])
+                & (raw_scale[:, 0] > 1e-6)
+            )
+
+        normalized = new_extrinsics[:, :, :3]
+
+        if return_scale:
+            return normalized, factor.detach(), observable
+
+        return normalized
+    
+    def normalize_depth(
+        self,
+        depth,
+        mask,
+        eps=1e-8,
+        return_scale=False,
+    ):
+        """
+        depth: [B,V,H,W,1]
+        mask:  [B,V,H,W]
+
+        Preserve the existing sample-level normalization over all selected
+        depth views. Optionally return the actual divisor.
+        """
+        if depth.ndim != 5 or depth.shape[-1] != 1:
+            raise ValueError("depth must have shape [B,V,H,W,1]")
+
+        if depth.shape[:4] != mask.shape:
+            raise ValueError(
+                "mask and depth must have the same first four dimensions"
+            )
+
+        B = depth.shape[0]
         depth_squeezed = depth.squeeze(-1)
-        norm = torch.zeros_like(depth_squeezed)
+        normalized = torch.zeros_like(depth_squeezed)
+
+        factor = depth.new_ones(B)
+        observable = torch.zeros(
+            B,
+            device=depth.device,
+            dtype=torch.bool,
+        )
 
         for b in range(B):
-            valid = depth_squeezed[b][mask[b] > 0]
-            if valid.numel() == 0:
+            valid_values = depth_squeezed[b][mask[b] > 0]
+
+            if valid_values.numel() == 0:
                 continue
 
-            mean = valid.mean()
-            
-            norm[b] = torch.where(mask[b] > 0, depth_squeezed[b] / (mean + eps), torch.zeros_like(depth_squeezed[b]))
+            mean = valid_values.mean()
+            divisor = mean + eps
 
-        return norm.unsqueeze(-1)
+            normalized[b] = torch.where(
+                mask[b] > 0,
+                depth_squeezed[b] / divisor,
+                torch.zeros_like(depth_squeezed[b]),
+            )
+
+            factor[b] = divisor
+            observable[b] = torch.isfinite(mean) & (mean > 0)
+
+        normalized = normalized.unsqueeze(-1)
+
+        if return_scale:
+            return normalized, factor.detach(), observable
+
+        return normalized
     
     def select_camera_prior(self, S, cam_drop_prob=0.1, rng=None):
         rng = rng if rng is not None else np.random.default_rng()
@@ -163,11 +255,17 @@ class ZeroAggregator(Aggregator):
 
         return sorted(idx.tolist())
     
-    def forward(self, images: torch.Tensor, 
-                extrinsics: torch.Tensor, 
-                intrinsics: torch.Tensor,
-                depth: torch.Tensor,
-                mask: torch.Tensor,) -> Tuple[List[torch.Tensor], int, torch.Tensor, torch.Tensor]:
+
+    def forward(
+        self,
+        images: torch.Tensor,
+        extrinsics: torch.Tensor,
+        intrinsics: torch.Tensor,
+        depth: torch.Tensor,
+        mask: torch.Tensor,
+        pose_is_metric=False,
+        depth_is_metric=False,
+    ) -> tuple:
         B, S, C_in, H, W = images.shape
         
         if C_in != 3:
@@ -189,6 +287,19 @@ class ZeroAggregator(Aggregator):
         camera_token = slice_expand_and_flatten(self.camera_token, B, S)
         register_token = slice_expand_and_flatten(self.register_token, B, S)
 
+        scale_token = None
+
+        if self.enable_scale:
+            scale_factors = torch.ones(
+                B, 2, device=depth.device, dtype=torch.float32
+            )
+            scale_valid = torch.zeros(
+                B, 2, device=depth.device, dtype=torch.bool
+            )
+            scale_coverage = torch.zeros(
+                B, 2, device=depth.device, dtype=torch.float32
+            )
+
         camera_prior_index = self.select_camera_prior(S, self.cam_drop_prob, rng=self.prior_rng) if extrinsics is not None else []
         depth_prior_index  = self.select_depth_prior(S, self.depth_drop_prob, rng=self.prior_rng)
         st = self.prior_stats; st["calls"] += 1; st["S"] += S
@@ -204,9 +315,25 @@ class ZeroAggregator(Aggregator):
 
             # [FIX / GEOM] Keep geometric normalization and pose encoding in fp32.
             with torch.amp.autocast("cuda", enabled=False):
-                extrinsics_prior_normalized = self.normalize_extrinsics(
-                    extrinsics_selected.float()
-                )
+                if self.enable_scale:
+                    (
+                        extrinsics_prior_normalized,
+                        pose_factor,
+                        pose_observable,
+                    ) = self.normalize_extrinsics(
+                        extrinsics_selected.float(),
+                        return_scale=True,
+                    )
+
+                    scale_factors[:, 0] = pose_factor
+                    scale_valid[:, 0] = pose_observable
+                    scale_coverage[:, 0] = (
+                        len(camera_prior_index) / float(S)
+                    )
+                else:
+                    extrinsics_prior_normalized = self.normalize_extrinsics(
+                        extrinsics_selected.float()
+                    )
                 pose_encoding = extri_intri_to_pose_encoding(
                     extrinsics=extrinsics_prior_normalized,
                     intrinsics=intrinsics_selected.float(),
@@ -233,7 +360,32 @@ class ZeroAggregator(Aggregator):
             depth_selected = torch.index_select(depth, dim=1, index=idx_tensor)   # [B, gt_len, H, W]
             mask_selected  = torch.index_select(mask,  dim=1, index=idx_tensor)   # [B, gt_len, H, W]
 
-            depth_prior_normalized = self.normalize_depth(depth_selected, mask_selected)
+            if self.enable_scale:
+                with torch.autocast(
+                    device_type=depth.device.type,
+                    enabled=False,
+                ):
+                    (
+                        depth_prior_normalized,
+                        depth_factor,
+                        depth_observable,
+                    ) = self.normalize_depth(
+                        depth_selected.float(),
+                        mask_selected,
+                        return_scale=True,
+                    )
+
+                    scale_factors[:, 1] = depth_factor
+                    scale_valid[:, 1] = depth_observable
+                    scale_coverage[:, 1] = (
+                        (mask_selected > 0).sum(dim=(1, 2, 3)).float()
+                        / float(S * H * W)
+                    )
+            else:
+                depth_prior_normalized = self.normalize_depth(
+                    depth_selected,
+                    mask_selected,
+                )
 
             depth_prior_normalized = depth_prior_normalized.view(B * depth_prior_length, 1, H, W)
             mask_selected = mask_selected.view(B * depth_prior_length, 1, H, W)
@@ -263,6 +415,30 @@ class ZeroAggregator(Aggregator):
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
 
+        if self.enable_scale:
+            scale_valid[:, 0] &= metric_sample_flag(
+                pose_is_metric,
+                B,
+                depth.device,
+            )
+            scale_valid[:, 1] &= metric_sample_flag(
+                depth_is_metric,
+                B,
+                depth.device,
+            )
+
+            with torch.autocast(
+                device_type=depth.device.type,
+                enabled=False,
+            ):
+                scale_token = self.scale_encoder(
+                    scale_factors,
+                    scale_valid,
+                    scale_coverage,
+                )
+
+            scale_token = scale_token.to(dtype=tokens.dtype)
+
         pos = None
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
@@ -290,9 +466,36 @@ class ZeroAggregator(Aggregator):
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
-                    tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos
-                    )
+                    if self.enable_scale:
+                        (
+                            tokens,
+                            global_idx,
+                            global_intermediates,
+                            scale_token,
+                        ) = self._process_global_attention_with_scale(
+                            tokens=tokens,
+                            scale_token=scale_token,
+                            B=B,
+                            S=S,
+                            P=P,
+                            C=C,
+                            global_idx=global_idx,
+                            pos=pos,
+                        )
+                    else:
+                        (
+                            tokens,
+                            global_idx,
+                            global_intermediates,
+                        ) = self._process_global_attention(
+                            tokens,
+                            B,
+                            S,
+                            P,
+                            C,
+                            global_idx,
+                            pos=pos,
+                        )
                 else:
                     raise ValueError(f"Unknown attention type: {attn_type}")
 
@@ -304,16 +507,37 @@ class ZeroAggregator(Aggregator):
         del concat_inter
         del frame_intermediates
         del global_intermediates
-        return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
+        
+        # return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
+        result = (
+            output_list,
+            self.patch_start_idx,
+            prior_pose_enc_full,
+            prior_mask,
+        )
+
+        if self.enable_scale:
+            scale_info = {
+                "token": scale_token,
+                "valid": scale_valid.detach(),
+            }
+            return result + (scale_info,)
+
+        return result
 
 
-    def inference(self, images: torch.Tensor, 
-                extrinsics: torch.Tensor, 
-                intrinsics: torch.Tensor,
-                depth: torch.Tensor,
-                mask: torch.Tensor,
-                depth_prior_index: List[int],
-                camera_prior_index: List[int]) -> Tuple[List[torch.Tensor], int]:
+    def inference(
+        self,
+        images: torch.Tensor,
+        extrinsics: torch.Tensor,
+        intrinsics: torch.Tensor,
+        depth: torch.Tensor,
+        mask: torch.Tensor,
+        depth_prior_index: List[int],
+        camera_prior_index: List[int],
+        pose_is_metric=False,
+        depth_is_metric=False,
+    ) -> tuple:
         B, S, C_in, H, W = images.shape
         
         if C_in != 3:
@@ -337,6 +561,19 @@ class ZeroAggregator(Aggregator):
         # Expand camera and register tokens to match batch size and sequence length
         camera_token = slice_expand_and_flatten(self.camera_token, B, S)
         register_token = slice_expand_and_flatten(self.register_token, B, S)
+
+        scale_token = None
+
+        if self.enable_scale:
+            scale_factors = torch.ones(
+                B, 2, device=depth.device, dtype=torch.float32
+            )
+            scale_valid = torch.zeros(
+                B, 2, device=depth.device, dtype=torch.bool
+            )
+            scale_coverage = torch.zeros(
+                B, 2, device=depth.device, dtype=torch.float32
+            )
         
         if len(camera_prior_index) != 0:
             camera_prior_length = len(camera_prior_index)
@@ -347,9 +584,25 @@ class ZeroAggregator(Aggregator):
 
             # [FIX / GEOM] Keep geometric normalization and pose encoding in fp32.
             with torch.amp.autocast("cuda", enabled=False):
-                extrinsics_prior_normalized = self.normalize_extrinsics(
-                    extrinsics_selected.float()
-                )
+                if self.enable_scale:
+                    (
+                        extrinsics_prior_normalized,
+                        pose_factor,
+                        pose_observable,
+                    ) = self.normalize_extrinsics(
+                        extrinsics_selected.float(),
+                        return_scale=True,
+                    )
+
+                    scale_factors[:, 0] = pose_factor
+                    scale_valid[:, 0] = pose_observable
+                    scale_coverage[:, 0] = (
+                        len(camera_prior_index) / float(S)
+                    )
+                else:
+                    extrinsics_prior_normalized = self.normalize_extrinsics(
+                        extrinsics_selected.float()
+                    )
                 pose_encoding = extri_intri_to_pose_encoding(
                     extrinsics=extrinsics_prior_normalized,
                     intrinsics=intrinsics_selected.float(),
@@ -376,7 +629,32 @@ class ZeroAggregator(Aggregator):
             depth_selected = torch.index_select(depth, dim=1, index=idx_tensor)
             mask_selected = torch.index_select(mask, dim=1, index=idx_tensor)
             
-            depth_prior_normalized = self.normalize_depth(depth_selected, mask_selected)
+            if self.enable_scale:
+                with torch.autocast(
+                    device_type=depth.device.type,
+                    enabled=False,
+                ):
+                    (
+                        depth_prior_normalized,
+                        depth_factor,
+                        depth_observable,
+                    ) = self.normalize_depth(
+                        depth_selected.float(),
+                        mask_selected,
+                        return_scale=True,
+                    )
+
+                    scale_factors[:, 1] = depth_factor
+                    scale_valid[:, 1] = depth_observable
+                    scale_coverage[:, 1] = (
+                        (mask_selected > 0).sum(dim=(1, 2, 3)).float()
+                        / float(S * H * W)
+                    )
+            else:
+                depth_prior_normalized = self.normalize_depth(
+                    depth_selected,
+                    mask_selected,
+                )
             
             depth_prior_normalized = depth_prior_normalized.view(B * depth_prior_length, 1, H, W)
             mask_selected = mask_selected.view(B * depth_prior_length, 1, H, W)
@@ -406,6 +684,30 @@ class ZeroAggregator(Aggregator):
         patch_tokens = patch_tokens + prior_depth_token
         tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
 
+        if self.enable_scale:
+            scale_valid[:, 0] &= metric_sample_flag(
+                pose_is_metric,
+                B,
+                depth.device,
+            )
+            scale_valid[:, 1] &= metric_sample_flag(
+                depth_is_metric,
+                B,
+                depth.device,
+            )
+
+            with torch.autocast(
+                device_type=depth.device.type,
+                enabled=False,
+            ):
+                scale_token = self.scale_encoder(
+                    scale_factors,
+                    scale_valid,
+                    scale_coverage,
+                )
+
+            scale_token = scale_token.to(dtype=tokens.dtype)
+
         pos = None
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
@@ -433,9 +735,36 @@ class ZeroAggregator(Aggregator):
                         pose_encoding=pose_encoding, register_shape = register_token.shape, P_old = P_old
                     )
                 elif attn_type == "global":
-                    tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos
-                    )
+                    if self.enable_scale:
+                        (
+                            tokens,
+                            global_idx,
+                            global_intermediates,
+                            scale_token,
+                        ) = self._process_global_attention_with_scale(
+                            tokens=tokens,
+                            scale_token=scale_token,
+                            B=B,
+                            S=S,
+                            P=P,
+                            C=C,
+                            global_idx=global_idx,
+                            pos=pos,
+                        )
+                    else:
+                        (
+                            tokens,
+                            global_idx,
+                            global_intermediates,
+                        ) = self._process_global_attention(
+                            tokens,
+                            B,
+                            S,
+                            P,
+                            C,
+                            global_idx,
+                            pos=pos,
+                        )
                 else:
                     raise ValueError(f"Unknown attention type: {attn_type}")
 
@@ -447,7 +776,23 @@ class ZeroAggregator(Aggregator):
         del concat_inter
         del frame_intermediates
         del global_intermediates
-        return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
+        
+        # return output_list, self.patch_start_idx, prior_pose_enc_full, prior_mask
+        result = (
+            output_list,
+            self.patch_start_idx,
+            prior_pose_enc_full,
+            prior_mask,
+        )
+
+        if self.enable_scale:
+            scale_info = {
+                "token": scale_token,
+                "valid": scale_valid.detach(),
+            }
+            return result + (scale_info,)
+
+        return result
     
     @staticmethod
     def _check_prior_index(idx, S, name, need_first):
@@ -507,3 +852,65 @@ class ZeroAggregator(Aggregator):
             intermediates.append(tokens.view(B, S, P, C))
 
         return tokens, frame_idx, intermediates
+
+    def _process_global_attention_with_scale(
+        self,
+        tokens,
+        scale_token,
+        B,
+        S,
+        P,
+        C,
+        global_idx,
+        pos=None,
+    ):
+        """
+        Append exactly ONE global scale token at the sequence tail.
+
+        Geometry tokens: [B,S*P,C]
+        Joined tokens:   [B,S*P+1,C]
+
+        The returned geometry tokens exclude the scale token.
+        """
+        geometry_token_count = S * P
+        tokens = tokens.reshape(B, geometry_token_count, C)
+
+        joined_pos = None
+        if pos is not None:
+            geometry_pos = pos.reshape(
+                B, geometry_token_count, 2
+            )
+            scale_pos = geometry_pos.new_zeros(B, 1, 2)
+
+            joined_pos = torch.cat(
+                [geometry_pos, scale_pos],
+                dim=1,
+            )
+
+        intermediates = []
+
+        for _ in range(self.aa_block_size):
+            joined = torch.cat(
+                [tokens, scale_token.to(tokens.dtype)],
+                dim=1,
+            )
+
+            block = self.global_blocks[global_idx]
+
+            if self.use_checkpoint and self.training:
+                joined = checkpoint(
+                    block,
+                    joined,
+                    pos=joined_pos,
+                    use_reentrant=False,
+                )
+            else:
+                joined = block(joined, pos=joined_pos)
+
+            tokens = joined[:, :geometry_token_count, :].contiguous()
+            scale_token = joined[:, geometry_token_count:, :].contiguous()
+
+            global_idx += 1
+            intermediates.append(tokens.reshape(B, S, P, C))
+
+        return tokens, global_idx, intermediates, scale_token

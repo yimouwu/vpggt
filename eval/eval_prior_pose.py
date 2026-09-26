@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""VPGGT benchmark evaluator — protocol v3.4: prior-conditioned pose / depth. (Metric scale = Stage 2, not here.)
+"""VPGGT benchmark evaluator — protocol v3.5: prior-conditioned pose / depth. (Metric scale = Stage 2, not here.)
 
 rows     final @ each coverage ratio (+ AA/AU/UU pair buckets at partial coverage); 'copy' = copy-on-anchors baseline
          at partial coverage (sim(3)-stitch the vision-only estimate onto the prior over anchored frames, then take the
          prior on those frames: does the model beat stitching?); 'prior' = the input itself; IT0..IT{K-1} (--dump_iters).
-metrics  RRA/RTA@{2,5,15}, AUC@{15,30} (= VGGT calculate_auc_np: mean over integer thresholds t=1..T of frac(max(rot,tra)<t)),
+metrics  RRA/RTA@{2,5,15}, AUC@{15,30} (the existing integer-bin histogram/CDF implementation in summarize()),
          ATE (sim(3), GT units), depth AbsRel / delta<1.25 (median-aligned).
          GT pairs with baseline < EPS_T have no translation direction: excluded from RTA/AUC (n_pairs_T), kept in RRA
          (n_pairs_R). A zero predicted baseline against a moving GT scores 90 deg.
-window   ONE contiguous strided window per scene; start frame and noise realization seeded by (--seed, crc32(realpath)),
-         so the same window is used from the global root, a per-environment root, or the GLB exporter.
-records  <out>/<arch>__<data>__f{F}s{S}.jsonl (aggregate rows) + .windows.jsonl (per window, per pair errors).
+window   Up to --windows_per_scene non-overlapping strided windows per scene, selected by window_starts().
+         The existing canonical scene identity and noise seeds are unchanged.
+records  <out>/<arch>__<data>__f{F}s{S}__<eval_id>.jsonl (aggregate rows)
+         + .windows.jsonl (per-window raw errors and summaries)
+         + .groups.json / .groups.csv (grouped metrics)
+         + .coverage.json (coverage and failure records).
 """
 from __future__ import annotations
 import argparse, glob, hashlib, json, os, subprocess, sys, time, zlib
@@ -20,6 +23,8 @@ from safetensors.torch import load_file
 from scipy.spatial.transform import Rotation
 import inspect
 import random
+import csv
+import re
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
 
@@ -206,17 +211,57 @@ def window_starts(n, frames, stride, max_windows):
         raise RuntimeError("Unexpected overlapping temporal spans")
     return starts.tolist()
 
-def iter_scene_windows(scenes, args):
+def iter_scene_windows(scenes, args, audit):
     for si, scene in enumerate(scenes):
+        entry = audit["scenes"][si]
+        sid = entry["scene_id"]
+
+        entry["status"] = "loading"
+        audit["active"] = {
+            "stage": "load_scene",
+            "scene_id": sid,
+        }
+
         frames, c2w, K, ids = load_scene(scene)
         starts = window_starts(
-            len(frames), args.frames, args.stride, args.windows_per_scene
+            len(frames),
+            args.frames,
+            args.stride,
+            args.windows_per_scene,
         )
+
+        entry.update({
+            "n_frames": len(frames),
+            "required_span": (args.frames - 1) * args.stride + 1,
+            "starts": [int(start) for start in starts],
+            "n_completed": 0,
+        })
+
         if not starts:
+            entry["status"] = "skipped_gt"
+            entry["reason"] = "too_short"
             print(f"[skip_gt] too short: {scene}, frames={len(frames)}")
             continue
+
+        entry["status"] = "running"
+
         for wi, start in enumerate(starts):
+            audit["active"] = {
+                "stage": "window",
+                "scene_id": sid,
+                "window_index": wi,
+                "start": int(start),
+            }
+
             yield si, wi, scene, frames, c2w, K, ids, start
+
+            # Increment only after the existing loop body has completed.
+            entry["n_completed"] += 1
+
+        entry["status"] = "ok"
+
+    audit["active"] = None
+
 
 # metrics
 def pairwise_errors(c2w_gt, c2w_est):
@@ -434,8 +479,542 @@ def _jsonable(arr):
     ]
 
 
+#  grouped reporting and coverage
+GROUP_SCHEMA = "scene-groups-r1"
+
+
+def load_scene_group_map(path):
+    """Optional mapping: canonical scene-path prefix -> environment metadata."""
+    if not path:
+        return {}
+
+    with open(path, "r", encoding="utf-8") as f:
+        mapping = json.load(f)
+
+    if not isinstance(mapping, dict):
+        raise TypeError("Scene group map must be a JSON object.")
+
+    for prefix, spec in mapping.items():
+        if (
+            not isinstance(prefix, str)
+            or "\\" in prefix
+            or any(part in {"", ".", ".."} for part in prefix.split("/"))
+        ):
+            raise ValueError(f"Invalid canonical scene prefix: {prefix!r}")
+
+        if not isinstance(spec, dict):
+            raise TypeError(f"Invalid group entry for {prefix}")
+
+        environment_id = spec.get("environment_id")
+        if not isinstance(environment_id, str) or not environment_id.strip():
+            raise ValueError(f"{prefix}: environment_id must be non-empty")
+
+        for key in ("environment", "difficulty"):
+            value = spec.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{prefix}: {key} must be a string or null")
+
+    return mapping
+
+
+def scene_group(scene_id, mapping):
+    """
+    Group using the canonical scene_id, not the split-root-relative path.
+    Explicit prefix mappings take priority.
+    """
+    for prefix in sorted(mapping, key=len, reverse=True):
+        if scene_id == prefix or scene_id.startswith(prefix + "/"):
+            spec = mapping[prefix]
+            environment_id = spec["environment_id"]
+            return {
+                "environment_id": environment_id,
+                "environment": (
+                    spec.get("environment")
+                    or environment_id.rsplit("/", 1)[-1]
+                ),
+                "difficulty": spec.get("difficulty"),
+                "source": f"map:{prefix}",
+            }
+
+    # Recognize only this explicit directory convention:
+    # .../<environment>/Data_easy|Data_hard/P<number>/...
+    parts = scene_id.split("/")
+    candidates = [
+        i
+        for i in range(1, len(parts) - 1)
+        if parts[i] in {"Data_easy", "Data_hard"}
+        and re.fullmatch(r"P[0-9]+", parts[i + 1])
+    ]
+
+    if len(candidates) == 1:
+        i = candidates[0]
+        return {
+            "environment_id": "/".join(parts[:i]),
+            "environment": parts[i - 1],
+            "difficulty": parts[i][len("Data_"):],
+            "source": "path:environment/Data_difficulty/Pnumber",
+        }
+
+    # Do not invent an environment from P000 or from a dataset alias.
+    return {
+        "environment_id": None,
+        "environment": None,
+        "difficulty": None,
+        "source": "unmapped",
+    }
+
+
+def finite_json(value):
+    """Use null for undefined numerical values in the new sidecar files."""
+    if isinstance(value, dict):
+        return {key: finite_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_json(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return finite_json(value.tolist())
+    if isinstance(value, np.generic):
+        return finite_json(value.item())
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def write_coverage(audit):
+    path = audit.get("_path")
+    if not path:
+        return
+
+    scenes = audit.get("scenes", [])
+    payload = {
+        key: value
+        for key, value in audit.items()
+        if not key.startswith("_")
+    }
+    payload["counts"] = {
+        "scenes_selected": len(scenes),
+        "scenes_ok": sum(s["status"] == "ok" for s in scenes),
+        "scenes_skipped_gt": sum(
+            s["status"] == "skipped_gt" for s in scenes
+        ),
+        "scenes_failed": sum(s["status"] == "failed" for s in scenes),
+        "windows_planned": sum(len(s.get("starts", [])) for s in scenes),
+        "windows_completed": sum(s.get("n_completed", 0) for s in scenes),
+    }
+
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(
+            finite_json(payload),
+            f,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+    os.replace(temporary, path)
+
+
+def bucket_from_windows(windows, row_key):
+    """Rebuild the existing bucket representation without rerunning inference."""
+    bucket = new_bucket()
+
+    for window in windows:
+        row = window["rows"].get(row_key)
+        if row is None:
+            continue
+
+        for key in ("rot", "tra"):
+            bucket[key].append(np.asarray([
+                np.nan if value is None else value
+                for value in row[key]
+            ], dtype=np.float64))
+
+        bucket["pairs"].append(
+            np.asarray(row["pairs"], dtype=np.int64).reshape(-1, 2)
+        )
+        bucket["cam"].append(
+            np.asarray(row["cam_idx"], dtype=np.int64)
+        )
+        bucket["ate"].append(
+            np.nan if row["ATE"] is None else row["ATE"]
+        )
+        bucket["window_ids"].append(window["window_id"])
+        bucket["scene_ids"].append(window["scene_id"])
+
+        for depth_row in row.get("depth_frames", []):
+            if depth_row is None:
+                continue
+
+            ar = depth_row["AbsRel"]
+            delta = depth_row["d125"]
+            bucket["ar"].append(ar)
+            bucket["dl"].append(delta)
+
+            if not depth_row["supplied"]:
+                bucket["ar_u"].append(ar)
+                bucket["dl_u"].append(delta)
+
+    return bucket
+
+
+def build_group_report(windows, records, S):
+    """
+    Reuse the original agg() for all pooled groups.
+    The original records are not modified.
+    """
+    if not windows or not records:
+        raise ValueError("Cannot group an empty evaluation.")
+
+    eval_ids = {
+        item["eval_id"]
+        for item in list(windows) + list(records)
+    }
+    if len(eval_ids) != 1:
+        raise ValueError("Mixed eval_id values in grouped reporting.")
+
+    window_ids = [window["window_id"] for window in windows]
+    if len(window_ids) != len(set(window_ids)):
+        raise ValueError("Duplicate window_id values in one evaluation.")
+
+    # Specifications come from the actual original aggregate rows.
+    # Examples: final, final:AA, copy:UU, prior, anchor, IT0.
+    specifications = []
+    label_ratios = {}
+
+    for record in records:
+        base_row, separator, mask_name = record["row"].partition(":")
+        if separator and mask_name not in {"AA", "AU", "UU"}:
+            raise ValueError(f"Unsupported pair bucket: {record['row']}")
+
+        ratio = record["prior"]["ratio"]
+        row_key = f"{base_row}@{ratio:.2f}"
+
+        previous = label_ratios.setdefault(row_key, ratio)
+        if previous != ratio:
+            raise ValueError(
+                "Two ratios collide in the existing two-decimal row key."
+            )
+
+        specifications.append(
+            (row_key, mask_name if separator else None)
+        )
+
+    def calculate(selected_windows):
+        cache = {}
+        results = []
+
+        for row_key, mask_name in specifications:
+            if row_key not in cache:
+                cache[row_key] = bucket_from_windows(
+                    selected_windows, row_key
+                )
+            results.append(agg(cache[row_key], S, mask_name))
+
+        return results
+
+    # Reconstruct the WHOLE original evaluation before producing new groups.
+    reconstructed = calculate(windows)
+
+    for record, metrics in zip(records, reconstructed):
+        original = record["metrics"]
+
+        for key in MKEYS:
+            expected = original[key]
+            expected = np.nan if expected is None else expected
+
+            if not np.isclose(
+                metrics[key],
+                expected,
+                rtol=0.0,
+                atol=1e-12,
+                equal_nan=True,
+            ):
+                raise AssertionError(
+                    f"Grouped reconstruction mismatch: "
+                    f"row={record['row']} "
+                    f"ratio={record['prior']['ratio']} metric={key}: "
+                    f"{metrics[key]} != {original[key]}"
+                )
+
+        if metrics["support_sha256"] != original["support_sha256"]:
+            raise AssertionError(
+                f"Support mismatch: {record['row']} "
+                f"ratio={record['prior']['ratio']}"
+            )
+
+    # Also attach readable per-window summaries alongside the existing
+    # raw errors. Raw errors, ATE and depth-frame records stay unchanged.
+    for window in windows:
+        if "group" not in window:
+            window["group"] = scene_group(window["scene_id"], {})
+
+        for row_key, row in window["rows"].items():
+            row["metrics"] = agg(
+                bucket_from_windows([window], row_key), S
+            )
+
+    groups = {}
+
+    def add_group(scope, group_id, labels, window):
+        key = (scope, group_id)
+        if key not in groups:
+            groups[key] = {
+                "group": {"id": group_id, **labels},
+                "windows": [],
+            }
+        groups[key]["windows"].append(window)
+
+    for window in windows:
+        labels = window["group"]
+        sid = window["scene_id"]
+
+        add_group("scene", sid, labels, window)
+
+        environment_id = labels.get("environment_id")
+        if environment_id is None:
+            continue
+
+        environment_labels = {
+            "environment_id": environment_id,
+            "environment": labels.get("environment"),
+            "difficulty": None,
+            "source": "pooled_scene_groups",
+        }
+        add_group(
+            "environment", environment_id, environment_labels, window
+        )
+
+        difficulty = labels.get("difficulty")
+        if difficulty:
+            difficulty_id = json.dumps(
+                [environment_id, difficulty], ensure_ascii=False
+            )
+            add_group(
+                "environment_difficulty",
+                difficulty_id,
+                {**environment_labels, "difficulty": difficulty},
+                window,
+            )
+
+    def make_row(scope, group, record, metrics, n_group_windows):
+        n_supported = metrics["n_windows"]
+
+        if n_supported == n_group_windows:
+            support_status = "complete"
+        elif n_supported == 0:
+            support_status = "unavailable"
+        else:
+            support_status = "partial"
+
+        return {
+            "scope": scope,
+            "group": group,
+            "row": record["row"],
+            "ratio": record["prior"]["ratio"],
+            "actual_ratio": record["prior"]["actual_ratio"],
+            "aggregation": (
+                "environment_macro"
+                if scope == "environment_macro"
+                else "same_as_original_agg"
+            ),
+            "evaluated_windows_in_group": n_group_windows,
+            "support_status": support_status,
+            "metrics": metrics,
+        }
+
+    output_rows = []
+    environment_metrics = []
+
+    for (scope, _), entry in sorted(groups.items()):
+        selected = entry["windows"]
+        group_metrics = calculate(selected)
+
+        for record, metrics in zip(records, group_metrics):
+            output_rows.append(make_row(
+                scope,
+                entry["group"],
+                record,
+                metrics,
+                len(selected),
+            ))
+
+        if scope == "environment":
+            environment_metrics.append(group_metrics)
+
+    unmapped = sorted({
+        window["scene_id"]
+        for window in windows
+        if window["group"].get("environment_id") is None
+    })
+
+    # This checks mapping completeness over evaluated windows.
+    # It does not establish full manifest/domain coverage.
+    environment_complete = not unmapped and bool(environment_metrics)
+
+    if environment_complete:
+        score_keys = [
+            key for key in MKEYS
+            if not key.startswith("n_")
+        ]
+
+        for index, record in enumerate(records):
+            # Keep whole-row support counts; only score fields become macro.
+            metrics = dict(reconstructed[index])
+            valid_environment_counts = {}
+
+            for key in score_keys:
+                values = np.asarray([
+                    item[index][key]
+                    for item in environment_metrics
+                ], dtype=np.float64)
+
+                valid = values[np.isfinite(values)]
+                metrics[key] = (
+                    float(valid.mean())
+                    if valid.size
+                    else float("nan")
+                )
+                valid_environment_counts[key] = int(valid.size)
+
+            row = make_row(
+                "environment_macro",
+                {
+                    "id": "all_mapped_environments",
+                    "environment_id": None,
+                    "environment": None,
+                    "difficulty": None,
+                    "source": "equal_weight_environment_scores",
+                },
+                record,
+                metrics,
+                len(windows),
+            )
+            row["n_environments"] = len(environment_metrics)
+            row["n_valid_environments"] = valid_environment_counts
+            output_rows.append(row)
+
+    context = {
+        key: value
+        for key, value in records[0].items()
+        if key not in {"row", "metrics", "prior"}
+    }
+    context["prior"] = {
+        key: value
+        for key, value in records[0]["prior"].items()
+        if key not in {"ratio", "actual_ratio"}
+    }
+
+    labels_by_scene = {
+        window["scene_id"]: window["group"]
+        for window in windows
+    }
+    grouping_sha256 = hashlib.sha256(
+        json.dumps(labels_by_scene, sort_keys=True).encode()
+    ).hexdigest()
+
+    return {
+        "schema": GROUP_SCHEMA,
+        "context": context,
+        "grouping_sha256": grouping_sha256,
+        "checks": {
+            "whole_run_reaggregation": "passed",
+            "absolute_tolerance": 1e-12,
+            "environment_complete": environment_complete,
+            "unmapped_scene_ids": unmapped,
+        },
+        "rows": output_rows,
+    }
+
+
+def write_group_report(stem, report):
+    clean = finite_json(report)
+
+    # Exclusive creation protects an existing sidecar during CPU backfills.
+    with open(
+        stem + ".groups.json", "x", encoding="utf-8"
+    ) as f:
+        json.dump(
+            clean,
+            f,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+
+    context = clean["context"]
+    data = context["data"]
+    prior = context["prior"]
+
+    common = {
+        "eval_id": context["eval_id"],
+        "arch": context["arch"],
+        "ckpt": context["ckpt"],
+        "ckpt_sha8": context["ckpt_sha8"],
+        "data": data["name"],
+        "role": data["role"],
+        "prior": prior["kind"],
+        "profile": prior["profile"],
+        "noise_level": prior["level"],
+        "spec": prior["spec"],
+        "depth_ratio": prior["depth_ratio"],
+        "frames": data["frames"],
+        "stride": data["stride"],
+        "K": context["K"],
+        "seed": data["seed"],
+        "amp": data["amp"],
+    }
+
+    row_fields = [
+        "scope", "row", "ratio", "actual_ratio", "aggregation",
+        "support_status", "evaluated_windows_in_group",
+        "n_environments",
+    ]
+    group_fields = [
+        "environment_id", "environment", "difficulty",
+    ]
+    metric_fields = MKEYS + ["support_sha256"]
+
+    fields = (
+        list(common)
+        + ["group_id"]
+        + group_fields
+        + row_fields
+        + metric_fields
+        + ["n_valid_environments"]
+    )
+
+    with open(
+        stem + ".groups.csv", "x", encoding="utf-8", newline=""
+    ) as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+
+        for row in clean["rows"]:
+            values = dict(common)
+            values["group_id"] = row["group"]["id"]
+            values.update({
+                key: row["group"].get(key)
+                for key in group_fields
+            })
+            values.update({
+                key: row.get(key)
+                for key in row_fields
+            })
+            values.update({
+                key: row["metrics"].get(key)
+                for key in metric_fields
+            })
+            values["n_valid_environments"] = json.dumps(
+                row.get("n_valid_environments", {}),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            writer.writerow(values)
+
+
 #  main
-def main():
+def main(audit=None):
+    audit = {} if audit is None else audit
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True); ap.add_argument("--ckpt", default=BASE); ap.add_argument("--base_ckpt", default=BASE)
     ap.add_argument("--tag", default=""); ap.add_argument("--out_dir", default="outputs/bench/adhoc")
@@ -461,7 +1040,17 @@ def main():
     ap.add_argument("--windows_per_scene", type=int, default=10)
     ap.add_argument("--png_depth_divisor", type=float, default=None)
     ap.add_argument("--split_role", choices=["dev", "final"], default="dev")
+    ap.add_argument(
+        "--scene_group_map",
+        default=os.environ.get("EVAL_SCENE_GROUP_MAP", ""),
+        help=(
+            "Optional JSON mapping canonical scene-path prefixes "
+            "to environment metadata."
+        ),
+    )
     args = ap.parse_args()
+
+    group_map = load_scene_group_map(args.scene_group_map)
 
     if args.frames < 2 or args.stride < 1:
         ap.error("--frames must be >=2 and --stride must be >=1")
@@ -491,6 +1080,27 @@ def main():
     data_name = args.data_name or os.path.basename(os.path.normpath(args.data_root))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     eval_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{git_rev()}-{os.getpid()}"
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    stem = os.path.join(
+        args.out_dir,
+        f"{args.arch}__{data_name}__"
+        f"f{args.frames}s{args.stride}__{eval_id}",
+    )
+
+    audit.update({
+        "_path": stem + ".coverage.json",
+        "schema": GROUP_SCHEMA,
+        "protocol": PROTOCOL,
+        "eval_id": eval_id,
+        "status": "running",
+        "metrics_written": False,
+        "arguments": dict(vars(args)),
+        "ckpt": args.ckpt,
+        "active": {"stage": "model_loading"},
+        "scenes": [],
+    })
+    write_coverage(audit)
 
     # ── model + hygiene
     random.seed(args.seed)
@@ -647,6 +1257,7 @@ def main():
         return model.inference(**kwargs)
 
     ck_sha, base_sha = sha8(args.ckpt), sha8(args.base_ckpt)
+    audit["ckpt_sha8"] = ck_sha
     backend = f"{type(model).__module__}.{type(model).__name__}"
 
     print(
@@ -655,9 +1266,31 @@ def main():
         "base_overlay=False"
     )
 
-    scenes = discover_scenes(args.data_root)[:args.max_scenes]
+    all_scenes = discover_scenes(args.data_root)
+    scenes = all_scenes[:args.max_scenes]
+
+    audit["n_discovered"] = len(all_scenes)
+
     if not scenes:
         raise SystemExit(f"No scenes under {args.data_root}")
+
+    scene_ids = set()
+    for scene in scenes:
+        sid = scene_identity(scene)
+        if sid in scene_ids:
+            raise ValueError(f"Repeated physical scene identity: {sid}")
+        scene_ids.add(sid)
+
+        audit["scenes"].append({
+            "scene_id": sid,
+            "scene": os.path.relpath(scene, args.data_root),
+            "group": scene_group(sid, group_map),
+            "status": "pending",
+            "starts": [],
+            "n_completed": 0,
+        })
+
+    write_coverage(audit)
 
     ratios = (
         [0.0] if args.prior == "none"
@@ -668,6 +1301,13 @@ def main():
                 or any(not 0 < r <= 1 for r in ratios)):
             raise ValueError("Camera ratios must be distinct values in (0, 1].")
         ratios = sorted(ratios)
+
+    # Preserve the existing row-key format, but never silently overwrite
+    # two distinct ratios that have the same two-decimal label.
+    if len({f"{r:.2f}" for r in ratios}) != len(ratios):
+        raise ValueError(
+            "Camera ratios collide in the existing two-decimal row keys."
+        )
 
     partial = [r for r in ratios if 0 < r < 1]
     res = {r: new_bucket() for r in ratios}
@@ -690,7 +1330,7 @@ def main():
     )
 
     for si, wi, scene, frames, c2w_gt, K, ids, start in iter_scene_windows(
-        scenes, args
+        scenes, args, audit
     ):
         n = len(frames)
         idx = start + np.arange(S) * args.stride
@@ -826,6 +1466,27 @@ def main():
             "rows": {},
             "diagnostics": {},
         }
+
+        win.update({
+            "record_schema": GROUP_SCHEMA,
+            "ckpt": args.ckpt,
+            "split_role": args.split_role,
+            "seed": args.seed,
+            "frames": S,
+            "stride": args.stride,
+            "fps": args.fps,
+            "K": args.num_iterations,
+            "eval_depth": args.eval_depth,
+            "z_far": args.z_far,
+            "amp": bool(args.amp and device == "cuda"),
+            "flags": {
+                "use_prior_init": args.use_prior_init,
+                "backend": backend,
+                "base_overlay": False,
+            },
+            "group": audit["scenes"][si]["group"],
+            "status": "ok",
+        })
 
         def to_c2w(pe):
             # Metric decoding is independent of network autocast.
@@ -1053,6 +1714,24 @@ def main():
     if n_used == 0:
         raise SystemExit("No valid evaluation windows; no result is published.")
 
+    # Reporting-only consistency checks.
+    if len(windows) != n_used:
+        raise AssertionError("Window list and n_used disagree.")
+
+    if sum(s["n_completed"] for s in audit["scenes"]) != n_used:
+        raise AssertionError("Coverage completion count and n_used disagree.")
+
+    for entry in audit["scenes"]:
+        if entry["status"] not in {"ok", "skipped_gt"}:
+            raise AssertionError(
+                f"Unfinished scene in completed evaluation: "
+                f"{entry['scene_id']} ({entry['status']})"
+            )
+        if entry["n_completed"] != len(entry["starts"]):
+            raise AssertionError(
+                f"Coverage window-plan mismatch: {entry['scene_id']}"
+            )
+
     window_digest = hashlib.sha256(
         json.dumps([
             (w["window_id"], w["input_sha256"])
@@ -1156,21 +1835,65 @@ def main():
             g = np.asarray(gauge_s); t0 = np.asarray(t0_norm) if t0_norm else np.asarray([np.nan])
             lines.append(f"# gauge-s: med={np.median(g):.3f} p10={np.percentile(g, 10):.3f} p90={np.percentile(g, 90):.3f} n={len(g)} | IT0 |t_0|: med={np.nanmedian(t0):.4f}")
             records[-1]["metrics"]["gauge_s_med"] = float(np.median(g)); records[-1]["metrics"]["t0_norm_med"] = float(np.nanmedian(t0))
-    txt = "\n".join(lines); print(txt)
-    os.makedirs(args.out_dir, exist_ok=True)
-    stem = os.path.join(
-        args.out_dir,
-        f"{args.arch}__{data_name}__f{S}s{args.stride}__{eval_id}",
+
+    txt = "\n".join(lines)
+    print(txt)
+
+    audit["active"] = {"stage": "grouped_aggregation"}
+    grouped_report = build_group_report(windows, records, S)
+
+    print(
+        "[groups] Whole-run reconstruction matches original metrics "
+        "(atol=1e-12; support hashes exact)."
     )
-    with open(stem + ".txt", "a") as f: f.write(txt + "\n")
-    with open(stem + ".jsonl", "a") as f:
-        for rec in records: f.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
-    with open(stem + ".windows.jsonl", "a") as f:
-        for w in windows: f.write(json.dumps(w, default=str) + "\n")
-    print(f"[out] {stem}.txt / .jsonl / .windows.jsonl (+{len(records)} rows, {len(windows)} windows)")
-    
+
+    unmapped = grouped_report["checks"]["unmapped_scene_ids"]
+    if unmapped:
+        print(
+            f"[groups WARNING] {len(unmapped)} evaluated scenes have "
+            "no environment mapping. Scene results are complete; "
+            "environment-macro is not published."
+        )
+
+    audit["active"] = {"stage": "write_results"}
+
+    with open(stem + ".txt", "a", encoding="utf-8") as f:
+        f.write(txt + "\n")
+
+    with open(stem + ".jsonl", "a", encoding="utf-8") as f:
+        for record in records:
+            f.write(
+                json.dumps(record, sort_keys=True, default=str) + "\n"
+            )
+
+    with open(
+        stem + ".windows.jsonl", "a", encoding="utf-8"
+    ) as f:
+        for window in windows:
+            f.write(json.dumps(window, default=str) + "\n")
+
+    write_group_report(stem, grouped_report)
+
+    audit.update({
+        "status": "complete",
+        "metrics_written": True,
+        "active": None,
+        "grouping_checks": grouped_report["checks"],
+    })
+    write_coverage(audit)
+
+    print(
+        f"[out] {stem}\n"
+        f"  original: .txt / .jsonl / .windows.jsonl\n"
+        f"  grouped:  .groups.json / .groups.csv\n"
+        f"  coverage: .coverage.json\n"
+        f"  rows={len(records)} windows={len(windows)} "
+        f"grouped_rows={len(grouped_report['rows'])}"
+    )
+
     # [LOG / VIS] begin
     if args.wandb:
+        audit["active"] = {"stage": "wandb"}
         import wandb
 
         state_path = os.path.join(
@@ -1236,6 +1959,9 @@ def main():
         artifact.add_file(stem + ".txt")
         artifact.add_file(stem + ".jsonl")
         artifact.add_file(stem + ".windows.jsonl")
+        artifact.add_file(stem + ".groups.json")
+        artifact.add_file(stem + ".groups.csv")
+        artifact.add_file(stem + ".coverage.json")
 
         for path in glb_files:
             artifact.add_file(
@@ -1249,8 +1975,42 @@ def main():
 
         run.log_artifact(artifact)
         run.finish()
+        audit["active"] = None
     # [LOG / VIS] end
 
 
 if __name__ == "__main__":
-    main()
+    audit = {}
+
+    try:
+        main(audit)
+    except BaseException as exc:
+        if audit.get("_path"):
+            audit["status"] = (
+                "failed_after_metrics"
+                if audit.get("metrics_written")
+                else "failed"
+            )
+            audit["error"] = {
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }
+
+            active = audit.get("active") or {}
+            active_scene = active.get("scene_id")
+
+            if active_scene is not None:
+                for entry in audit.get("scenes", []):
+                    if entry["scene_id"] == active_scene:
+                        entry["status"] = "failed"
+                        entry["error"] = dict(audit["error"])
+
+            try:
+                write_coverage(audit)
+            except Exception as report_error:
+                print(
+                    f"[coverage ERROR] {report_error}",
+                    file=sys.stderr,
+                )
+
+        raise

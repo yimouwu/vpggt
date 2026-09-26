@@ -31,14 +31,13 @@ cd "$(dirname "$0")/../.."
 export PYTHONUNBUFFERED=1
 
 if (( $# != 1 )); then
-    echo "Usage: $0 C1|C2" >&2
+    echo "Usage: $0 C1|C2|SCALE" >&2
     exit 2
 fi
 
 C=$1
 NG=${NG:-2}
 SMOKE=${SMOKE:-0}
-DO_EVAL=${DO_EVAL:-1}
 EVAL_ONLY=${EVAL_ONLY:-0}
 EVAL_EPOCHS=${EVAL_EPOCHS:-last}
 PART=${EVAL_PART:-main}
@@ -109,7 +108,7 @@ epochs = cfg.get("num_train_epochs")
 if not isinstance(epochs, int) or epochs < 1:
     raise SystemExit("num_train_epochs must be a positive integer")
 
-expected_prc = candidate == "C2"
+expected_prc = candidate in ("C2", "SCALE")
 if bool(cfg.get("use_prior_init", False)) != expected_prc:
     raise SystemExit(f"{candidate}: unexpected use_prior_init")
 

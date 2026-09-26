@@ -156,6 +156,7 @@ def load_model(cfg, device):
         depth_drop_prob=cfg.get("depth_drop_prob", 0.1),
         use_prior_init=cfg.get("use_prior_init", False),
         enable_checkpoint=cfg.get("enable_checkpoint", True),
+        enable_scale=cfg.get("enable_scale", False),
     )
 
     logger.info(f"Loading pretrained weights from local path {path}")
@@ -272,6 +273,31 @@ def build_optimizer(model: torch.nn.Module, cfg: Any) -> torch.optim.Optimizer:
             })
             logger.info(f"point_head lr set to {cfg.get('lr_point_head', cfg.get('lr'))}")
 
+    if cfg.get("enable_scale", False):
+        exclude_keys.extend(
+            ["aggregator.scale_encoder", "scale_head"]
+        )
+
+        scale_parameters = [
+            parameter
+            for name, parameter in model.named_parameters()
+            if parameter.requires_grad
+            and name.startswith(
+                ("aggregator.scale_encoder.", "scale_head.")
+            )
+        ]
+
+        if not scale_parameters:
+            raise RuntimeError(
+                "Scale is enabled but no trainable scale parameters were found"
+            )
+
+        param_groups.append({
+            "params": scale_parameters,
+            "lr": cfg.get("lr_scale", 1e-4),
+            "name": "scale",
+        })
+
     other_params = [
         p for n, p in model.named_parameters()
         if not any(k in n for k in exclude_keys) and p.requires_grad
@@ -340,14 +366,23 @@ def build_loss_criterion(cfg: Any) -> MultitaskLoss:
             "gradient_loss_fn": cfg.get("point_gradient_loss_fn", "normal"),
             "valid_range": cfg.get("point_valid_range", 0.98)
         },
-        # scale={"weight": cfg.get("scale_loss_weight", 1.0)} if cfg.get("enable_scale", False) else None,
+        scale={
+            "weight": cfg.get("scale_loss_weight", 1.0),
+            "min_depth_pixels": cfg.get(
+                "scale_min_depth_pixels", 100
+            ),
+        } if cfg.get("enable_scale", False) else None,
     )
     
     logger.info("Loss criterion initialized:")
     logger.info(f"  Camera loss weight: {cfg.get('camera_loss_weight', 5.0)}")
     logger.info(f"  Depth loss weight: {cfg.get('depth_loss_weight', 1.0)}")
     logger.info(f"  Point loss weight: {cfg.get('point_loss_weight', 1.0)}")
-    # logger.info(f"  Scale loss weight: {cfg.get('scale_loss_weight', 1.0)}")
+    if cfg.get("enable_scale", False):
+        logger.info(
+            "Scale loss: detached balanced depth/pose log-ratio target, "
+            f"log-L1 weight={cfg.get('scale_loss_weight', 1.0)}"
+        )
     return criterion
 
 
