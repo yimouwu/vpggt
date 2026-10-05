@@ -1,0 +1,54 @@
+\begin{table}[p]
+\centering
+\caption{\textbf{Released-weight PRC intervention on TartanAir-V2.} A0 uses released OmniVGGT; A1 uses the same weights with PRC. Neither receives additional training.}
+\label{tab:released_full_v2}
+\begingroup
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\renewcommand{\arraystretch}{1.0}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrclrrrrr@{}}
+\toprule
+D & C & Pose & Model & AR$\downarrow$ & $\delta_1\uparrow$ & R@$5^\circ\uparrow$ & T@$5^\circ\uparrow$ & A@$30^\circ\uparrow$ \\
+\midrule
+0 & 0 & -- & A0 & 0.106 & 89.88 & 89.96 & 55.60 & 77.68 \\
+0 & 0 & -- & A1 & 0.106 & 89.88 & 89.96 & 55.60 & 77.68 \\
+\midrule
+30 & 0 & -- & A0 & 0.072 & 93.47 & 90.31 & 51.25 & 76.47 \\
+30 & 0 & -- & A1 & 0.072 & 93.47 & 90.31 & 51.25 & 76.47 \\
+50 & 0 & -- & A0 & 0.059 & 95.03 & 90.49 & 50.20 & 76.14 \\
+50 & 0 & -- & A1 & 0.059 & 95.03 & 90.49 & 50.20 & 76.14 \\
+70 & 0 & -- & A0 & 0.046 & 96.62 & 90.31 & 50.00 & 75.93 \\
+70 & 0 & -- & A1 & 0.046 & 96.62 & 90.31 & 50.00 & 75.93 \\
+100 & 0 & -- & A0 & 0.031 & 98.43 & 90.87 & 50.01 & 76.09 \\
+100 & 0 & -- & A1 & 0.031 & 98.43 & 90.87 & 50.01 & 76.09 \\
+\midrule
+0 & 30 & GT & A0 & 0.105 & 89.90 & 90.12 & 58.79 & 78.21 \\
+0 & 30 & GT & A1 & 0.105 & 89.90 & 90.18 & 59.49 & 78.51 \\
+0 & 50 & GT & A0 & 0.105 & 89.96 & 90.37 & 64.26 & 80.46 \\
+0 & 50 & GT & A1 & 0.105 & 89.96 & 90.43 & 64.89 & 81.00 \\
+0 & 70 & GT & A0 & 0.104 & 90.01 & 91.78 & 73.19 & 84.08 \\
+0 & 70 & GT & A1 & 0.104 & 90.01 & 92.07 & 73.81 & 84.88 \\
+0 & 100 & GT & A0 & 0.104 & 90.05 & 97.75 & 92.63 & 93.88 \\
+0 & 100 & GT & A1 & 0.104 & 90.05 & 99.57 & 94.94 & 96.09 \\
+\midrule
+0 & 30 & N & A0 & 0.105 & 89.90 & 90.10 & 58.04 & 77.88 \\
+0 & 30 & N & A1 & 0.105 & 89.90 & 90.13 & 58.24 & 77.98 \\
+0 & 50 & N & A0 & 0.105 & 89.96 & 90.31 & 61.09 & 79.16 \\
+0 & 50 & N & A1 & 0.105 & 89.96 & 90.39 & 60.46 & 79.12 \\
+0 & 70 & N & A0 & 0.104 & 90.01 & 91.72 & 66.73 & 81.35 \\
+0 & 70 & N & A1 & 0.104 & 90.01 & 91.98 & 65.56 & 81.09 \\
+0 & 100 & N & A0 & 0.104 & 90.05 & 97.74 & 80.41 & 88.94 \\
+0 & 100 & N & A1 & 0.104 & 90.05 & 99.58 & 80.40 & 89.37 \\
+\midrule
+100 & 100 & GT & A0 & 0.031 & 98.43 & 97.28 & 91.68 & 93.65 \\
+100 & 100 & GT & A1 & 0.031 & 98.43 & 99.45 & 93.85 & 95.70 \\
+100 & 100 & N & A0 & 0.031 & 98.43 & 97.22 & 80.04 & 88.76 \\
+100 & 100 & N & A1 & 0.031 & 98.43 & 99.46 & 80.20 & 89.40 \\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{\linewidth}\raggedright
+All settings include RGB. D/C denote view coverage percentages. AR is median-aligned AbsRel. Angular scores and $\delta_1$ are percentages; T/A use sign-free errors.
+\end{minipage}
+\endgroup
+\end{table}

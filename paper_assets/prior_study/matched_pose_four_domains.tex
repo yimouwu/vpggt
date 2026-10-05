@@ -1,0 +1,56 @@
+\begin{table}[p]
+\centering
+\caption{\textbf{Pose under matched training across four datasets.} All settings include RGB. C1 is OmniVGGT-trained; C2 is VPGGT with PRC only. Bold compares C1 and C2 at identical input settings.}
+\label{tab:matched_pose_four_domains}
+\begingroup
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\renewcommand{\arraystretch}{1.0}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrclrrrrrrrr@{}}
+\toprule
+& & & & \multicolumn{2}{c}{TartanAir-V2} & \multicolumn{2}{c}{Virtual KITTI 2} & \multicolumn{2}{c}{TUM RGB-D} & \multicolumn{2}{c}{C3VD} \\
+\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}\cmidrule(l){11-12}
+D & C & Pose & Model & $T_5\uparrow$ & $A_{30}\uparrow$ & $T_5\uparrow$ & $A_{30}\uparrow$ & $T_5\uparrow$ & $A_{30}\uparrow$ & $T_5\uparrow$ & $A_{30}\uparrow$ \\
+\midrule
+0 & 0 & -- & C1 & \textbf{46.48} & \textbf{75.01} & 99.65 & \textbf{99.21} & \textbf{51.22} & 69.17 & \textbf{29.19} & \textbf{61.55} \\
+0 & 0 & -- & C2 & 46.35 & 74.63 & \textbf{99.68} & 99.15 & 50.33 & \textbf{69.33} & 27.75 & 61.49 \\
+\midrule
+30 & 0 & -- & C1 & \textbf{42.18} & \textbf{73.39} & 99.65 & \textbf{99.14} & 47.33 & 66.46 & 25.33 & 54.68 \\
+30 & 0 & -- & C2 & 41.98 & 73.12 & \textbf{99.68} & 99.01 & \textbf{48.56} & \textbf{66.66} & \textbf{26.12} & \textbf{54.92} \\
+50 & 0 & -- & C1 & \textbf{41.86} & \textbf{73.01} & \textbf{99.40} & \textbf{98.89} & 45.78 & 66.21 & 30.52 & 57.00 \\
+50 & 0 & -- & C2 & 41.66 & 72.77 & 99.14 & 98.57 & \textbf{45.89} & \textbf{66.46} & \textbf{30.72} & \textbf{57.29} \\
+70 & 0 & -- & C1 & \textbf{41.28} & \textbf{72.90} & \textbf{99.08} & \textbf{98.78} & 47.89 & 68.22 & \textbf{37.48} & 62.24 \\
+70 & 0 & -- & C2 & 40.72 & 72.67 & 98.98 & 98.63 & \textbf{49.22} & \textbf{68.87} & 36.99 & \textbf{62.33} \\
+100 & 0 & -- & C1 & \textbf{40.87} & 73.01 & 98.54 & 98.44 & 51.89 & 70.71 & 53.23 & 74.26 \\
+100 & 0 & -- & C2 & 40.40 & \textbf{73.04} & \textbf{98.79} & \textbf{98.47} & \textbf{52.33} & \textbf{71.77} & \textbf{54.22} & \textbf{74.59} \\
+\midrule
+0 & 30 & GT & C1 & \textbf{46.28} & \textbf{72.91} & 99.65 & \textbf{99.45} & 49.00 & 67.92 & 27.95 & 60.43 \\
+0 & 30 & GT & C2 & 43.81 & 70.92 & \textbf{99.68} & 99.33 & \textbf{51.00} & \textbf{69.29} & \textbf{28.74} & \textbf{60.89} \\
+0 & 50 & GT & C1 & \textbf{49.60} & \textbf{74.03} & \textbf{99.68} & \textbf{99.43} & 49.67 & 67.19 & 28.89 & 61.84 \\
+0 & 50 & GT & C2 & 46.96 & 72.00 & 99.56 & 99.27 & \textbf{55.00} & \textbf{70.74} & \textbf{35.26} & \textbf{64.52} \\
+0 & 70 & GT & C1 & \textbf{57.03} & \textbf{76.87} & \textbf{99.33} & \textbf{99.32} & 51.56 & 68.26 & 32.30 & 64.50 \\
+0 & 70 & GT & C2 & 55.55 & 75.65 & 99.02 & 99.05 & \textbf{60.11} & \textbf{73.50} & \textbf{46.81} & \textbf{71.01} \\
+0 & 100 & GT & C1 & 73.32 & 84.67 & 99.71 & 99.66 & 58.78 & 71.04 & 43.16 & 69.42 \\
+0 & 100 & GT & C2 & \textbf{76.65} & \textbf{85.85} & \textbf{99.81} & \textbf{99.87} & \textbf{73.78} & \textbf{80.46} & \textbf{76.74} & \textbf{88.48} \\
+\midrule
+0 & 30 & N & C1 & \textbf{46.31} & \textbf{72.90} & 99.65 & \textbf{99.45} & 49.22 & 67.85 & \textbf{27.65} & \textbf{59.62} \\
+0 & 30 & N & C2 & 43.68 & 70.89 & \textbf{99.68} & 99.33 & \textbf{49.78} & \textbf{68.64} & 26.02 & 58.60 \\
+0 & 50 & N & C1 & \textbf{49.63} & \textbf{74.02} & \textbf{99.68} & \textbf{99.43} & 49.11 & 67.00 & 28.00 & \textbf{60.38} \\
+0 & 50 & N & C2 & 46.83 & 71.94 & 99.56 & 99.27 & \textbf{51.11} & \textbf{69.28} & \textbf{28.84} & 58.77 \\
+0 & 70 & N & C1 & \textbf{57.08} & \textbf{76.86} & \textbf{99.27} & \textbf{99.31} & 51.44 & 68.25 & 31.85 & \textbf{62.94} \\
+0 & 70 & N & C2 & 55.28 & 75.52 & 99.02 & 99.05 & \textbf{55.00} & \textbf{70.89} & \textbf{34.77} & 61.50 \\
+0 & 100 & N & C1 & 73.12 & 84.65 & 99.68 & 99.66 & 58.89 & 70.89 & 42.62 & 67.73 \\
+0 & 100 & N & C2 & \textbf{75.77} & \textbf{85.50} & \textbf{99.81} & \textbf{99.85} & \textbf{67.00} & \textbf{76.37} & \textbf{55.46} & \textbf{72.81} \\
+\midrule
+100 & 100 & GT & C1 & 74.66 & 84.76 & 99.75 & 99.54 & 55.89 & 71.86 & 55.51 & 76.36 \\
+100 & 100 & GT & C2 & \textbf{76.87} & \textbf{85.80} & \textbf{99.81} & \textbf{99.79} & \textbf{68.44} & \textbf{79.08} & \textbf{81.78} & \textbf{91.04} \\
+100 & 100 & N & C1 & 74.65 & 84.72 & 99.75 & 99.52 & 55.56 & 71.16 & 54.07 & \textbf{74.80} \\
+100 & 100 & N & C2 & \textbf{76.05} & \textbf{85.51} & \textbf{99.78} & \textbf{99.77} & \textbf{63.44} & \textbf{75.31} & \textbf{60.40} & 74.53 \\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{\linewidth}\raggedright
+D/C are provided-view percentages. GT/N describes pose quality; supplied intrinsics and depth are uncorrupted. Ties at displayed precision are unmarked. $T_5$ and $A_{30}$ are sign-free RTA@$5^\circ$ and AUC@$30^\circ$, in percent, pooled over eligible pairs.
+\end{minipage}
+\endgroup
+\end{table}

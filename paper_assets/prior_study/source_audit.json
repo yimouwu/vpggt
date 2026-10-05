@@ -1,0 +1,47 @@
+{
+  "sources": [
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_v35_r2/tables/v2/table1.tex",
+      "sha256": "0f1fcb29e259c1b34c70cd7025020c5e14cef314d9337f8d2f3ba3a3c76a3c8e",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_C1C2_e2_main_evalg4_20260919T051859/tables/v2/table1.tex",
+      "sha256": "e67e6bdec1ec7cf2be23fdece1e6f811731a5d2964819515fc17ab7a3e91f3eb",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_v35_r2/tables/vkitti-eval/table1.tex",
+      "sha256": "c25e6dadf6ac06f826a3e08c36640e3573f59b3efb1b4a7e70c816a449c45f67",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_C1C2_e2_main_evalg4_20260919T051859/tables/vkitti-eval/table1.tex",
+      "sha256": "7a294095b35fb58f1a1450965c6b6823752d86fa4c15348c76f28df9b9624fa0",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_v35_r2/tables/tum-eval/table1.tex",
+      "sha256": "cb32e2ff48ecc673444e08fa86c920c8e407b3c8050106b3845c3fa415c2b027",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_C1C2_e2_main_evalg4_20260919T051859/tables/tum-eval/table1.tex",
+      "sha256": "a66b5b33034e2fb6659523b15838637dc2e3a783e20d13e296a075fa03035919",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_v35_r2/tables/c3vd-eval/table1.tex",
+      "sha256": "4ebfd9356da5c11cba9841a317114fcd4b89fa28f0564adf319f2dcff5a7af8c",
+      "parsed_rows": 30
+    },
+    {
+      "path": "/root/autodl-tmp/vpggt/outputs/bench_stage1_C1C2_e2_main_evalg4_20260919T051859/tables/c3vd-eval/table1.tex",
+      "sha256": "cefe2e69b0093abea24994e71933fc079a15cdfdddc8861c7adb8f7f02211d7f",
+      "parsed_rows": 30
+    }
+  ],
+  "precision": "displayed source-table precision",
+  "parentheses": "ignored; relative to each model's RGB row",
+  "cross_run_protocol_verified": false
+}
