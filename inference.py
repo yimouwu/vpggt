@@ -18,6 +18,18 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 
 
+DATASET_PRESETS = {
+    "tartanair_v2": {"z_far": 500.0},
+    "vkitti2": {
+        "z_far": 655.0,
+        "depth_template": "{stem}_depth.png",
+        "depth_png_scale": 100.0,
+    },
+    "tum": {"z_far": 10.0},
+    "c3vd": {"z_far": 0.15},
+}
+
+
 def write_json(path, obj):
     Path(path).write_text(
         json.dumps(obj, indent=2, ensure_ascii=False, default=str),
@@ -107,13 +119,24 @@ def inspect_scene(args):
         print("Camera file not found:", camera_path)
     depth_path = related_path(args, args.depth_template, stem)
     if depth_path.exists():
-        d = read_depth_file(depth_path, args.depth_png_scale)
+        d = np.asarray(
+            read_depth_file(depth_path, args.depth_png_scale),
+            dtype=np.float32,
+        ) * args.depth_to_m
         good = np.isfinite(d) & (d > 0)
         print("Depth file:", depth_path)
         print("Depth shape/dtype:", d.shape, d.dtype)
         if good.any():
-            print("Positive-depth percentiles:",
-                  np.percentile(d[good], [1, 50, 99]))
+            pos = d[good]
+            p1, p50, p99 = np.percentile(pos, [1, 50, 99])
+            dmax = float(pos.max())
+            print(f"Positive-depth p1/p50/p99/max: {p1:.4g} {p50:.4g} {p99:.4g} {dmax:.6g}")
+            print(f"Fraction at max: {(pos >= dmax * (1 - 1e-6)).mean():.3%} (large => sentinel or saturation)")
+            print(f"Fraction >= 6e4 (float16 far-plane sentinel): {(pos >= 6e4).mean():.3%}")
+            if args.z_far is not None:
+                print(f"Fraction >= z_far={args.z_far}: {(pos >= args.z_far).mean():.3%}")
+    else:
+        print("Depth file not found:", depth_path)
     print("This inspection does NOT infer units or pose convention.")
 
 def load_scene(args):
@@ -152,6 +175,8 @@ def load_scene(args):
     intrinsics = np.tile(np.eye(3, dtype=np.float32), (S, 1, 1))
     depth = np.zeros((S, H, W, 1), dtype=np.float32)
     mask = np.zeros((S, H, W), dtype=bool)
+    
+    depth_stats = []   # per supplied depth view: what the model will actually receive
 
     for j, (path, stem) in enumerate(zip(selected, stems)):
         with Image.open(path) as image:
@@ -203,8 +228,36 @@ def load_scene(args):
                 if m.shape != d.shape:
                     raise ValueError(f"Mask/depth shape mismatch: {mask_path}")
                 valid &= m > 0
+
+            # Audit BEFORE the far limit. Far-plane sentinels (TartanAir: float16
+            # max 65504; VKITTI2: 655.35 m) must never reach normalize_depth().
+            # The evaluator removes them with the per-dataset z_far (paper Table 7);
+            # the demo must do exactly the same.
+            pos = d[valid]
+            stat = {"stem": stem}
+            if pos.size:
+                p50, p99 = np.percentile(pos, [50, 99]).tolist()
+                dmax = float(pos.max())
+                pinned = float((pos >= dmax * (1 - 1e-6)).mean())   # sentinel/saturation
+                stat.update(
+                    p50=p50, p99=p99, max=dmax, frac_at_max=pinned,
+                    frac_removed_by_z_far=(
+                        float((pos >= args.z_far).mean())
+                        if args.z_far is not None else None
+                    ),
+                )
+                sentinel = dmax >= 6e4 or (pinned > 5e-3 and dmax > 20 * p50)
+                if args.z_far is None and sentinel:
+                    raise ValueError(
+                        f"{depth_path}: far-plane sentinel detected (max={dmax:.4g}, "
+                        f"median={p50:.4g}, {pinned:.1%} of pixels at max). Pass --z_far: "
+                        "TartanAir-V2 500, VKITTI2 655, TUM 10, C3VD 0.15."
+                    )
             if args.z_far is not None:
                 valid &= d < args.z_far
+            stat["fed_valid_fraction"] = float(valid.mean())
+            depth_stats.append(stat)
+
             d = np.where(valid, d, 0).astype(np.float32)
             d = np.asarray(
                 Image.fromarray(d).resize((W, H), Image.Resampling.NEAREST)
@@ -216,6 +269,24 @@ def load_scene(args):
             ).astype(bool)
             depth[j, ..., 0] = d
             mask[j] = valid
+            
+            # Exact processed-grid statistics used by inference.
+            fed = d[valid]
+            stat["processed_size_wh"] = [W, H]
+            stat["processed_valid_pixels"] = int(valid.sum())
+            stat["processed_valid_fraction"] = float(valid.mean())
+            stat["processed_valid_mean"] = (
+                float(fed.mean(dtype=np.float64)) if fed.size else None
+            )
+            stat["processed_valid_max"] = (
+                float(fed.max()) if fed.size else None
+            )
+
+            if fed.size:
+                if not np.isfinite(fed).all() or np.any(fed <= 0):
+                    raise RuntimeError(f"Invalid supplied depth after preprocessing: {stem}")
+                if args.z_far is not None and np.any(fed >= args.z_far):
+                    raise RuntimeError(f"Depth limit violation after preprocessing: {stem}")
 
     arrays = {
         "images": np.stack(rgb_list).astype(np.float32),
@@ -254,6 +325,8 @@ def load_scene(args):
             file_sha256(args.camera_prior_npz) if override is not None else None
         ),
         "input_sha256": arrays_sha256(arrays),
+        "z_far": args.z_far,
+        "supplied_depth_stats": depth_stats,
         "preprocessing": "RGB bicubic; depth/mask nearest; row-scaled intrinsics",
     }
     return tensors, arrays, meta
@@ -385,6 +458,40 @@ def run_inference(args, out):
             meta["scale_prior_valid"] = (
                 original["scale_prior_valid"].detach().cpu().tolist()
             )
+            if "scale_prior_factors" in original:
+                factors = (
+                    original["scale_prior_factors"]
+                    .detach().float().cpu().numpy()[0]
+                )
+                coverage = (
+                    original["scale_prior_coverage"]
+                    .detach().float().cpu().numpy()[0]
+                )
+                valid_flags = (
+                    original["scale_prior_valid"]
+                    .detach().bool().cpu().numpy()[0]
+                )
+
+                def safe_log(x):
+                    x = float(x)
+                    return float(np.log(x)) if np.isfinite(x) and x > 0 else None
+
+                meta["scale_token_inputs"] = {
+                    "normalization_factors_C_D": factors.tolist(),
+                    "log_a_C": safe_log(factors[0]),
+                    "log_a_D": safe_log(factors[1]),
+                    "coverage_C_D": coverage.tolist(),
+                    "valid_C_D": valid_flags.tolist(),
+                    "note": (
+                        "Normalization statistics are recorded even when metric "
+                        "conditioning is disabled. An invalid modality uses the "
+                        "encoder placeholder; its recorded factor need not be 1. "
+                        "Coverage is view-based for cameras and valid-pixel-based "
+                        "for depth."
+                    ),
+                }
+
+
             del converted
 
     meta.update({
@@ -815,6 +922,7 @@ def viewer(pred, args, out, measurements):
         pred, args.use_point_map
     )
     valid = background_valid(valid, rgb, args)
+    valid = apply_display_file_masks(valid, pred, args, out)
     ids = np.flatnonzero(valid)
     if ids.size == 0:
         raise RuntimeError("No valid points to display")
@@ -881,30 +989,79 @@ def viewer(pred, args, out, measurements):
     ).astype(np.uint8)
     preview = server.gui.add_image(image0, label="Selected camera RGB")
 
+    def select_display_points():
+        threshold = float(
+            np.percentile(valid_confidence, drop.value)
+        )
+
+        keep = confidence[priority] >= threshold
+
+        if select.value != "All":
+            keep &= frame_ids[priority] == int(select.value)
+
+        picked = priority[keep]
+        eligible = len(picked)
+
+        if cap.value and args.max_points > 0:
+            picked = picked[:args.max_points]
+
+        return picked, eligible, threshold
+
     options = {}
-    if "precision" in inspect.signature(server.scene.add_point_cloud).parameters:
+    if "precision" in inspect.signature(
+        server.scene.add_point_cloud
+    ).parameters:
         options["precision"] = "float32"
+
+    initial_ids, initial_eligible, initial_threshold = (
+        select_display_points()
+    )
+
     cloud = server.scene.add_point_cloud(
         "/cloud",
-        points=xyz[ids[:1]], colors=rgb[ids[:1]],
-        point_size=radius * size.value, point_shape="circle", **options,
+        points=np.ascontiguousarray(
+            xyz[initial_ids], dtype=np.float32
+        ),
+        colors=np.ascontiguousarray(
+            rgb[initial_ids], dtype=np.uint8
+        ),
+        point_size=radius * size.value,
+        point_shape="circle",
+        **options,
+    )
+
+    def refresh_status(picked, eligible, threshold):
+        status.content = (
+            f"After confidence/frame filter: **{eligible:,}**\n\n"
+            f"Actually displayed: **{len(picked):,}**\n\n"
+            f"Confidence threshold: **{threshold:.6g}**"
+        )
+
+        print(
+            f"[viewer] displayed={len(picked):,}, "
+            f"eligible={eligible:,}, "
+            f"xyz+rgb array bytes≈{len(picked) * 15:,}",
+            flush=True,
+        )
+
+    refresh_status(
+        initial_ids,
+        initial_eligible,
+        initial_threshold,
     )
 
     def update():
-        threshold = np.percentile(valid_confidence, drop.value)
-        keep = confidence[priority] >= threshold
-        if select.value != "All":
-            keep &= frame_ids[priority] == int(select.value)
-        picked = priority[keep]
-        eligible = len(picked)
-        if cap.value and args.max_points > 0:
-            picked = picked[:args.max_points]
-        cloud.points = xyz[picked]
-        cloud.colors = rgb[picked]
-        status.content = (
-            f"After confidence/frame filter: **{eligible:,}**\n\n"
-            f"Actually displayed: **{len(picked):,}**"
-        )
+        picked, eligible, threshold = select_display_points()
+
+        with server.atomic():
+            cloud.points = np.ascontiguousarray(
+                xyz[picked], dtype=np.float32
+            )
+            cloud.colors = np.ascontiguousarray(
+                rgb[picked], dtype=np.uint8
+            )
+
+        refresh_status(picked, eligible, threshold)
 
     def go_to(client, i):
         if client is None:
@@ -1043,7 +1200,7 @@ def viewer(pred, args, out, measurements):
             "frame": select.value,
         })
 
-    update()
+    # update()
     print(f"Viewer: http://127.0.0.1:{args.port}", flush=True)
     try:
         while True:
@@ -1339,6 +1496,75 @@ def export_assets(pred, supplied, target, args, out):
     })
 
 
+def apply_display_file_masks(valid, pred, args, out):
+    directory = getattr(args, "display_mask_dir", None)
+    if directory is None:
+        return valid
+
+    root = Path(directory).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Display-mask directory missing: {root}")
+
+    S, _, H, W = pred["images"].shape
+    keep = np.asarray(valid, dtype=bool).reshape(S, H, W).copy()
+    records = []
+
+    for i, value in enumerate(pred["frame_stems"]):
+        stem = str(value)
+        if Path(stem).name != stem:
+            raise ValueError(f"Unsafe frame stem: {stem}")
+
+        path = root / args.display_mask_template.format(stem=stem)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Required display mask missing for frame {stem}: {path}"
+            )
+
+        m = np.asarray(read_mask_file(path))
+        if m.ndim == 3 and m.shape[-1] == 1:
+            m = m[..., 0]
+        if m.ndim != 2:
+            raise ValueError(
+                f"Expected a 2D display mask, got {m.shape}: {path}"
+            )
+
+        source_shape = list(m.shape)
+        m = np.isfinite(m) & (m > 0)
+
+        if m.shape != (H, W):
+            if not args.display_mask_resize:
+                raise ValueError(
+                    f"Mask grid {m.shape} differs from processed grid "
+                    f"{(H, W)}: {path}. Use --display_mask_resize only "
+                    "when the mask is aligned with the full source image."
+                )
+            m = np.asarray(
+                Image.fromarray(m.astype(np.uint8)).resize(
+                    (W, H), Image.Resampling.NEAREST
+                )
+            ).astype(bool)
+
+        keep[i] &= m
+
+        records.append({
+            "frame_stem": stem,
+            "file": str(path),
+            "sha256": file_sha256(path),
+            "source_shape_hw": source_shape,
+            "processed_shape_hw": [H, W],
+            "mask_valid_pixels": int(m.sum()),
+        })
+
+    write_json(out / "display_mask_manifest.json", {
+        "purpose": "display_only",
+        "model_predictions_modified": False,
+        "mask_semantics": "positive values are valid",
+        "records": records,
+    })
+
+    return keep.reshape(-1)
+
+
 def background_valid(valid, colors, args):
     valid = valid.copy()
     if args.mask_black_bg:
@@ -1353,6 +1579,7 @@ def export_cloud(pred, args, out):
         pred, args.use_point_map
     )
     valid = background_valid(valid, colors, args)
+    valid = apply_display_file_masks(valid, pred, args, out)
     ids = np.flatnonzero(valid)
     if len(ids) == 0:
         raise ValueError("No valid cloud points")
@@ -1599,6 +1826,8 @@ def make_parser():
     new("amp", choices=["off", "bf16"], default="off", help="Inference autocast")
     new("pose_convention", choices=["c2w", "w2c"], default="c2w",
         help="Convention stored in camera NPZ files")
+    new("dataset", choices=sorted(DATASET_PRESETS),
+        help="Apply the evaluator's per-dataset depth settings (paper Table 7)")
 
     for name, kind, default, help_text in [
         ("num_iterations", int, 4, "VPGGT refinement iterations"),
@@ -1650,6 +1879,26 @@ def make_parser():
                    help="Geometry used by viewer, measurement and PLY/GLB")
     v.add_argument("--use_point_map", action="store_true",
                    help="Use point head instead of depth unprojection")
+    v.add_argument(
+        "--display_mask_dir",
+        help=(
+            "Directory containing per-frame display masks. "
+            "Every selected frame must have a mask."
+        ),
+    )
+    v.add_argument(
+        "--display_mask_template",
+        default="{stem}_mask.npy",
+        help="Display-mask filename template; positive values are valid",
+    )
+    v.add_argument(
+        "--display_mask_resize",
+        action="store_true",
+        help=(
+            "Allow nearest-neighbor resizing of full-image-aligned "
+            "display masks to the processed RGB grid"
+        ),
+    )
     for name, kind, default, help_text in [
         ("max_points", int, 0, "Display/export point cap; 0=unlimited"),
         ("conf_percentile", float, 0, "Drop this lowest confidence percentile"),
@@ -1685,6 +1934,10 @@ def main():
     parser = make_parser()
     args = parser.parse_args()
     explicit = {x.split("=", 1)[0] for x in sys.argv[1:] if x.startswith("--")}
+    if args.dataset:
+        for key, value in DATASET_PRESETS[args.dataset].items():
+            if f"--{key}" not in explicit:
+                setattr(args, key, value)
     replay = bool(args.saved_run or args.view_npz)
     if replay and explicit & parser.forward_flags:
         parser.error(
@@ -1698,13 +1951,33 @@ def main():
         parser.error("point_size_ratio must be in [0.00005,0.005]")
     if not 0.002 <= args.camera_size_ratio <= 0.15:
         parser.error("camera_size_ratio must be in [0.002,0.15]")
-    if not all(0 <= x <= 100 for x in (args.camera_ratio, args.depth_ratio)):
-        parser.error("Prior ratios are percentages in [0,100]")
-    if args.pose_to_m <= 0 or args.depth_to_m <= 0:
-        parser.error("Unit multipliers must be positive")
-    if args.z_far is not None and args.z_far <= 0:
-        parser.error("z_far must be positive")
-    if args.num_iterations < 1 or args.capture_width < 1 or args.capture_height < 1:
+    if not all(
+        np.isfinite(x) and 0 <= x <= 100
+        for x in (args.camera_ratio, args.depth_ratio)
+    ):
+        parser.error("Prior ratios must be finite percentages in [0,100]")
+
+    for name in ("pose_to_m", "depth_to_m"):
+        value = getattr(args, name)
+        if not np.isfinite(value) or value <= 0:
+            parser.error(f"{name} must be finite and positive")
+
+    if args.z_far is not None:
+        if not np.isfinite(args.z_far) or args.z_far <= 0:
+            parser.error("z_far must be finite and positive")
+
+    if args.depth_png_scale is not None:
+        if (
+            not np.isfinite(args.depth_png_scale)
+            or args.depth_png_scale <= 0
+        ):
+            parser.error("depth_png_scale must be finite and positive")
+
+    if (
+        args.num_iterations < 1
+        or args.capture_width < 1
+        or args.capture_height < 1
+    ):
         parser.error("Iteration count and capture dimensions must be positive")
     if args.no_gt and args.view_source == "gt":
         parser.error("--view_source gt is incompatible with --no_gt")
@@ -1728,6 +2001,19 @@ def main():
         else:
             if not all((args.scene_dir, args.checkpoint, args.out_dir)):
                 parser.error("New inference needs scene_dir/checkpoint/out_dir")
+            requests_depth_prior = (
+                bool(args.depth_indices)
+                if args.depth_indices is not None
+                else args.depth_ratio > 0
+            )
+            reads_depth = requests_depth_prior or not args.no_gt
+            if args.z_far is None and reads_depth:
+                parser.error(
+                    "--z_far is required whenever depth is read (prior or GT), matching "
+                    "the evaluator's per-dataset limit (paper Table 7): TartanAir-V2 500, "
+                    "VKITTI2 655, TUM 10, C3VD 0.15. Image-only scenes without any depth "
+                    "files: --no_gt --depth_ratio 0."
+                )
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA is required for new inference")
             if args.model == "omnivggt":

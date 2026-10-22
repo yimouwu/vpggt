@@ -216,6 +216,9 @@ class VPGGT(nn.Module, PyTorchModelHubMixin):
                 predictions["scale_log"] = log_scale
                 predictions["metric_scaling_factor"] = log_scale.exp()
                 predictions["scale_prior_valid"] = scale_info["valid"]
+                for key in ("factors", "coverage"):
+                    if key in scale_info:
+                        predictions[f"scale_prior_{key}"] = scale_info[key]
 
         return predictions
 

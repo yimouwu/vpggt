@@ -789,6 +789,9 @@ class ZeroAggregator(Aggregator):
             scale_info = {
                 "token": scale_token,
                 "valid": scale_valid.detach(),
+                # read-only diagnostics; no head consumes them
+                "factors": scale_factors.detach(),    # [B,2] = (a_C, a_D) actually used; 1.0 where absent
+                "coverage": scale_coverage.detach(),  # [B,2] = (rho_C, rho_D)
             }
             return result + (scale_info,)
 
