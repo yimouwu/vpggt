@@ -4,6 +4,12 @@
 <h2>VPGGT</h2>
 
 <p>
+  <strong>
+    Prior-aware 3D perception from images, camera observations and depth.
+  </strong>
+</p>
+
+<p>
   <a href="https://arxiv.org/abs/2610.05531v1">
     <img src="https://img.shields.io/badge/arXiv-2610.05531v1-b31b1b"
          alt="arXiv paper">
@@ -11,6 +17,14 @@
   <a href="https://yimouwu.com/vpggt/">
     <img src="https://img.shields.io/badge/Project-Website-green"
          alt="Project website">
+  </a>
+  <a href="#quick-start">
+    <img src="https://img.shields.io/badge/Quick_Start-Inference-blue"
+         alt="Quick start">
+  </a>
+  <a href="#checkpoints">
+    <img src="https://img.shields.io/badge/Models-Checkpoints-orange"
+         alt="Checkpoints">
   </a>
 </p>
 
@@ -24,38 +38,119 @@
 <p>The Chinese University of Hong Kong</p>
 <p><sup>†</sup> Corresponding authors</p>
 
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#multi-modal-inference">Multi-Modal Inference</a> ·
+  <a href="#outputs-and-python-access">Outputs</a> ·
+  <a href="#visualization-and-replay">Visualization</a> ·
+  <a href="#training">Training</a> ·
+  <a href="#evaluation">Evaluation</a>
+</p>
+
 </div>
 
 ## Overview
 
-VPGGT extends OmniVGGT/VGGT with explicit camera-prior access during
-refinement and a prior-conditioned metric-scale branch.
+**VPGGT — Vision-Prior Geometry Grounded Transformer — combines RGB images
+with optional camera and depth observations to predict dense geometry and
+camera parameters.**
 
-The implementation supports RGB images with optional camera and depth
-observations. Camera observations contain intrinsics and poses together.
+It extends OmniVGGT/VGGT with explicit camera-prior access during refinement
+and a prior-conditioned metric-scale branch.
 
-The main components are
+The method has three main components:
 
-- synthetic pose-prior corruption for training and controlled evaluation;
-- a parameter-free Prior Residual Connection in the camera head;
-- a global scale token conditioned on available metric normalization
-  statistics.
+- **Sensor-motivated pose corruption:** training and controlled evaluation
+  with synthetic noisy camera-pose priors.
+- **Prior Residual Connection (PRC):** a parameter-free mechanism that makes
+  supplied camera priors directly accessible during camera refinement.
+- **Metric Global Attention:** a global scale token conditioned on available
+  metric normalization statistics, predicting a shared scale for geometric
+  outputs.
 
-PRC does not guarantee that refinement preserves or improves a supplied
-prior. A shared output scale does not by itself enforce consistency between
-camera, depth and pointmap predictions.
+### What can I do with this repository?
 
-`inference.py` is the unified demo, export and replay entry point.
-It is not a replacement for the fixed-protocol evaluator.
+| You have | You can run |
+|---|---|
+| RGB images | Image-only geometry inference |
+| RGB and camera observations | Camera-conditioned reconstruction |
+| RGB and depth observations | Depth-conditioned reconstruction |
+| RGB, cameras and depth | Jointly conditioned reconstruction |
+| Clean or noisy camera priors and diagnostic GT | Prior / prediction / GT comparisons |
+| A saved prediction archive | Export, measurement and visualization without another model forward pass |
 
-## Installation
+The current inference interface groups **camera intrinsics and pose together**
+as a camera observation. Depth observations can be supplied independently.
 
-### GPU inference and training
+### Why try it?
+
+- Use ordinary image folders; no training-dataset conversion is required.
+- Supply observations on all views or selected views only.
+- Save dense depth, camera intrinsics, camera poses and available pointmaps.
+- Keep native model outputs separate from diagnostic alignment and display filtering.
+- Export useful results on a headless server without opening a browser.
+- Replay saved predictions locally without loading model weights.
+
+<!-- FIGURE SLOT 1
+Replace the table below with:
+![VPGGT overview](assets/teaser.png)
+
+Suggested content:
+RGB + optional clean/noisy camera observations + optional depth
+    -> VPGGT
+    -> metric depth, camera trajectory and colored reconstruction.
+
+Label which observations are supplied and which outputs are predicted.
+Do not use GT-fitted geometry as an unlabeled native metric result.
+-->
+
+<table>
+<tr><td align="center">
+<br><br>
+<strong>Figure 1 — VPGGT at a glance</strong><br>
+Images + optional geometric observations → depth, cameras and 3D geometry
+<br><br>
+<em>Visual overview will be added here.</em>
+<br><br>
+</td></tr>
+</table>
+
+If VPGGT is useful for your work, consider giving the repository a star ⭐
+and citing the paper.
+
+## Contents
+
+- [Quick Start](#quick-start)
+- [Checkpoints](#checkpoints)
+- [Multi-Modal Inference](#multi-modal-inference)
+- [Input Formats](#input-formats)
+- [Frame Selection and Prior Coverage](#frame-selection-and-prior-coverage)
+- [Explicit Masks](#explicit-masks)
+- [Ground-Truth Comparisons](#ground-truth-comparisons)
+- [Outputs and Python Access](#outputs-and-python-access)
+- [Metric Scale and Trajectory Alignment](#metric-scale-and-trajectory-alignment)
+- [Visualization and Replay](#visualization-and-replay)
+- [Measurements](#measurements)
+- [PLY and GLB Export](#ply-and-glb-export)
+- [Preparing a Small Example](#preparing-a-small-example)
+- [Noisy Camera Priors](#noisy-camera-priors)
+- [Method](#method)
+- [Training](#training)
+- [Evaluation](#evaluation)
+- [Troubleshooting](#troubleshooting)
+- [Reproducibility and Limitations](#reproducibility-and-limitations)
+- [Citation](#citation)
+- [License](#license)
+- [Acknowledgments](#acknowledgments)
+
+## Quick Start
+
+### 1. Install
 
 Run from the repository root.
 
 ```bash
-conda create -n vpggt python=3.10
+conda create -n vpggt python=3.10 -y
 conda activate vpggt
 
 python -m pip install \
@@ -66,335 +161,374 @@ python -m pip install -r requirements.txt
 mkdir -p checkpoints
 ```
 
-Use the project's tested environment for reproducing existing experiments.
-Do not upgrade dependencies in an active experiment environment without
-recording the change.
+The command above follows the project's experiment environment.
+Use a PyTorch build compatible with your machine, and record any environment
+changes when reproducing experiments.
 
-Useful environment checks are
+Check the installation:
 
 ```bash
 python -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"
-python -c "import importlib.metadata as m; print('viser', m.version('viser'))"
 python inference.py --help
 ```
 
-If a thread environment variable is malformed, use valid values for the
-specific diagnostic process rather than editing the training environment.
+**New model inference currently requires CUDA.**
+Saved-result replay does not execute a model and does not require CUDA.
+
+### 2. Select a checkpoint
+
+Use a scale-enabled VPGGT checkpoint for the metric examples below.
 
 ```bash
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python inference.py --help
+CKPT="checkpoints/VPGGT.safetensors"
+test -f "$CKPT"
 ```
 
-### Local replay
+See [Checkpoints](#checkpoints) for checkpoint types and release status.
+`inference.py` loads a local checkpoint; it does not automatically download one.
 
-The current `inference.py` imports PyTorch at module level, so PyTorch must
-be installed even when replay does not execute a model.
+### 3. Reconstruct your images
 
-A replay environment requires
+Place your images in a directory:
 
-- Python;
-- NumPy;
-- Pillow;
-- PyTorch;
-- Viser;
-- Matplotlib when generating diagnostic images;
-- trimesh only when exporting GLB.
+```text
+my_scene/
+└── images/
+    ├── 000000.png
+    ├── 000001.png
+    └── ...
+```
 
-Use the same Viser version as the machine that produced the demo when
-possible. Record the actual installed version rather than assuming a
-version number.
-
-## Quick start
-
-### 1. Run inference and open the viewer on the same machine
-
-The following example uses a CUDA-capable machine and a processed
-TartanAir-V2 scene.
-
-The checkpoint path is a project-local example, not an automatically
-downloaded release.
+Run:
 
 ```bash
-CKPT="outputs/vpggt-prc-scale-tail-g4-b24a3-20260921-183418/checkpoint-epoch-2/model.safetensors"
-SCENE="datasets/processed/tartanair_v2/AbandonedFactory2/Easy/P000"
-OUT="outputs/paper_vis/af2e_C100_D0_demo"
-
 python -u inference.py \
-  --scene_dir "$SCENE" \
+  --image_folder my_scene/images \
   --checkpoint "$CKPT" \
-  --dataset tartanair_v2 \
-  --frames 0 3 6 9 12 15 18 21 24 27 \
-  --camera_ratio 100 \
-  --depth_ratio 0 \
-  --pose_is_metric \
-  --out_dir "$OUT" \
-  --pred_space raw \
-  --conf_percentile 25 \
-  --max_points 1500000 \
+  --max_frames 10 \
+  --gt_compare none \
+  --pred_space metric \
+  --out_dir outputs/demo/my_scene
+```
+
+This saves numerical predictions, depth visualizations and camera information.
+**No browser or visualization server is required.**
+
+The current loader expects the selected source images to have the same
+original resolution. It resizes the full image rather than applying a crop.
+
+Each new inference run requires an empty or nonexistent output directory.
+Omit `--out_dir` to create a timestamped directory under `outputs/inference/`.
+
+### 4. Inspect the results
+
+The run contains:
+
+```text
+outputs/demo/my_scene/
+├── inputs.npz
+├── predictions_raw.npz
+├── predictions_metric.npz
+├── run.json
+└── assets/
+    └── predictions_metric/
+        └── export_<timestamp>/
+            ├── rgb/
+            ├── depth_pred_native/
+            ├── depth_float/
+            ├── valid_mask/
+            ├── cameras.npz
+            ├── cameras.json
+            ├── trajectory_pred_native.png
+            └── ...
+```
+
+Start with:
+
+- `depth_pred_native/`: unaligned predicted-depth visualizations;
+- `depth_float/`: numerical predicted-depth arrays;
+- `cameras.json`: readable camera matrices;
+- `cameras.npz`: camera arrays for downstream code;
+- `predictions_metric.npz`: the complete saved metric prediction.
+
+### 5. Optionally open the viewer
+
+```bash
+python inference.py \
+  --saved_run outputs/demo/my_scene \
+  --pred_space metric \
+  --gt_compare none \
+  --no_export \
+  --max_points 500000 \
   --serve \
   --port 8080
 ```
 
-Open the following address in a browser on that machine.
+Open:
 
 ```text
 http://127.0.0.1:8080
 ```
 
-This example supplies RGB, intrinsics and camera poses.
-It supplies no depth observations to the model.
+The point cap is a display setting. It does not reduce the numerical prediction
+arrays saved by inference.
 
-`--pred_space raw` selects relative/model-gauge geometry for visualization.
-It does not disable the scale token inside a scale-enabled checkpoint.
+For a remote server, see [Visualization and Replay](#visualization-and-replay).
 
-The point cap and confidence threshold are explicit display settings.
-They do not change the numerical predictions stored in the run directory.
+## Checkpoints
 
-Every new inference run requires a new or empty output directory.
+**Public checkpoint download links will be added with the model release.**
+Until then, use a local checkpoint with `--checkpoint`.
 
-### 2. RGB-only inference
+<!-- RELEASE TODO
+Before announcing downloadable models, replace the status above with:
+- actual checkpoint download/model-card URLs;
+- checkpoint filename and SHA256;
+- architecture and PRC setting;
+- whether the scale branch is present;
+- checkpoint/weight license;
+- tested inference command and environment.
 
-Use the same checkpoint and scene but a different output directory.
+Do not point a download badge at a nonexistent Hugging Face repository.
+-->
+
+| Checkpoint type | Main use | PRC setting | Saved output space |
+|---|---|---|---|
+| VPGGT Stage 2, scale-enabled | Prior-conditioned metric geometry | `--prc on` | Raw and metric |
+| C2 Stage 1 | Trained PRC geometry baseline | `--prc on` | Raw |
+| C1 Stage 1 | Matched training baseline without PRC | `--prc off` | Raw |
+| Official OmniVGGT | External implementation through the demo adapter | Not a VPGGT PRC setting | Raw in this adapter |
+
+For a scale-enabled checkpoint:
 
 ```bash
-python -u inference.py \
-  --scene_dir "$SCENE" \
-  --checkpoint "$CKPT" \
-  --dataset tartanair_v2 \
-  --frames 0 3 6 9 12 15 18 21 24 27 \
-  --camera_ratio 0 \
-  --depth_ratio 0 \
-  --out_dir outputs/paper_vis/af2e_RGB_demo \
-  --pred_space raw \
-  --conf_percentile 25 \
-  --max_points 1500000 \
-  --serve
+--scale auto --pred_space metric
 ```
 
-GT may still be loaded after inference for diagnostic panels.
-That does not make GT a model input.
-
-For an image-only folder with no diagnostic GT files, use `--no_gt`.
-
-### 3. Full camera and depth observations
+For a checkpoint without the scale branch:
 
 ```bash
-python -u inference.py \
-  --scene_dir "$SCENE" \
+--scale auto --pred_space raw
+```
+
+`--scale` controls model construction and must agree with checkpoint keys.
+`--pred_space` chooses which already-saved output space to export or view.
+
+Do not disable the scale branch merely to visualize relative geometry:
+
+```bash
+# Correct for viewing raw output from a scale-enabled checkpoint:
+--pred_space raw
+```
+
+The loader uses strict checkpoint loading, except for the explicitly handled
+tracking-head keys in the VPGGT path.
+
+### Official OmniVGGT adapter
+
+The unified entry point can also use an existing official OmniVGGT checkout:
+
+```bash
+python inference.py \
+  --model omnivggt \
+  --omni_root /path/to/OmniVGGT-official \
+  --checkpoint /path/to/OmniVGGT.safetensors \
+  --image_folder my_scene/images \
+  --max_frames 10 \
+  --gt_compare none \
+  --pred_space raw \
+  --out_dir outputs/demo/omnivggt_my_scene
+```
+
+Do not pass VPGGT-only options such as `--prc`, `--scale` or
+`--num_iterations` to this mode.
+
+This is a demo adapter, not a claim of identical preprocessing to every
+external benchmark.
+
+## Multi-Modal Inference
+
+The following examples use a local scale-enabled checkpoint:
+
+```bash
+CKPT="checkpoints/VPGGT.safetensors"
+```
+
+### Images and cameras
+
+```bash
+python inference.py \
+  --image_folder my_scene/images \
+  --camera_folder my_scene/cameras \
   --checkpoint "$CKPT" \
-  --dataset tartanair_v2 \
-  --frames 0 3 6 9 12 15 18 21 24 27 \
-  --camera_ratio 100 \
-  --depth_ratio 100 \
+  --pose_is_metric \
+  --gt_compare none \
+  --pred_space metric \
+  --out_dir outputs/demo/my_scene_camera
+```
+
+Camera files may contain clean poses, noisy poses, or estimates from an
+upstream system.
+
+**Providing a camera folder does not declare those cameras to be GT.**
+
+### Images and depth
+
+```bash
+python inference.py \
+  --image_folder my_scene/images \
+  --depth_folder my_scene/depths \
+  --checkpoint "$CKPT" \
+  --depth_is_metric \
+  --z_far 10 \
+  --gt_compare none \
+  --pred_space metric \
+  --out_dir outputs/demo/my_scene_depth
+```
+
+This example assumes metre-valued NPY Z-depth.
+Choose `--z_far` according to the declared validity policy for your data.
+
+For PNG depth, also supply its decoding divisor:
+
+```bash
+--depth_png_scale 1000
+```
+
+Use that value only when the actual encoding is 1000 stored units per
+decoded depth unit. The loader does not infer depth units.
+
+### Images, cameras and depth
+
+```bash
+python inference.py \
+  --image_folder my_scene/images \
+  --camera_folder my_scene/cameras \
+  --depth_folder my_scene/depths \
+  --checkpoint "$CKPT" \
   --pose_is_metric \
   --depth_is_metric \
-  --out_dir outputs/paper_vis/af2e_C100_D100_demo \
+  --z_far 10 \
+  --gt_compare none \
   --pred_space metric \
-  --conf_percentile 25 \
-  --max_points 1500000 \
-  --serve
+  --out_dir outputs/demo/my_scene_camera_depth
 ```
 
-With exact depth supplied on every view, depth evaluation primarily tests
-preservation of the observations. It is not RGB-only depth prediction or
-completion of unobserved views.
+By default, a supplied observation folder enables automatic discovery of
+matching files on the selected RGB views.
 
-### 4. C3VD example
-
-This command assumes preprocessing has already converted depth and
-translations to metres.
+To require observations on every selected view:
 
 ```bash
-python -u inference.py \
-  --scene_dir datasets/processed/c3vd/cecum_t1_a \
+--camera_ratio 100 --depth_ratio 100
+```
+
+To use exact selected-window indices:
+
+```bash
+--camera_indices 0 2 4 \
+--depth_indices 1 3
+```
+
+If any camera observations are supplied, selected view `0` must have one.
+
+### Processed C3VD example
+
+This example uses a scene from the project's C3VD test split and assumes
+preprocessing has converted pose translations and depth to metres.
+
+```bash
+SCENE="datasets/splits/c3vd_test/cecum_t4_a"
+
+python inference.py \
+  --scene_dir "$SCENE" \
   --checkpoint "$CKPT" \
   --dataset c3vd \
   --frames 0 3 6 9 12 15 18 21 24 27 \
   --camera_ratio 100 \
   --depth_ratio 0 \
   --pose_is_metric \
-  --out_dir outputs/paper_vis/c3vd_C100_D0_demo \
+  --mask_dir "$SCENE" \
+  --gt_compare both \
   --pred_space metric \
-  --mask_black_bg \
-  --conf_percentile 20 \
-  --max_points 1000000 \
-  --camera_size_ratio 0.004 \
-  --serve
+  --out_dir outputs/demo/c3vd_test_camera
 ```
 
-`--mask_black_bg` is display-only RGB filtering. It is not a substitute for
-the input depth-validity mask and can also remove genuinely dark surfaces.
+This supplies cameras but no depth observations.
+GT depth is loaded separately after inference for diagnostics.
 
-### 5. TUM RGB-D example
+The supplied cameras in this example are the scene's clean camera files.
+This is a clean-prior-conditioned example, not a noisy-prior experiment.
+
+### Processed TartanAir-V2 example
 
 ```bash
-python -u inference.py \
-  --scene_dir datasets/processed/tum/rgbd_dataset_freiburg3_walking_xyz \
+SCENE="datasets/processed/tartanair_v2/AbandonedFactory2/Easy/P000"
+
+python inference.py \
+  --scene_dir "$SCENE" \
   --checkpoint "$CKPT" \
-  --dataset tum \
-  --start 100 \
-  --end 160 \
-  --stride 3 \
-  --max_frames 20 \
+  --dataset tartanair_v2 \
+  --frames 0 3 6 9 12 15 18 21 24 27 \
   --camera_ratio 100 \
   --depth_ratio 0 \
   --pose_is_metric \
-  --out_dir outputs/paper_vis/tum_C100_D0_demo \
+  --gt_compare both \
   --pred_space metric \
-  --conf_percentile 25 \
-  --max_points 1500000 \
-  --serve
+  --out_dir outputs/demo/tartanair_camera
 ```
 
-This selects source-list positions 100, 103, ..., 157.
-
-## Advanced options
-
-### Frame selection
-
-Source positions index the naturally sorted RGB file list. They are not
-necessarily the integer IDs embedded in filenames.
+To supply all depth observations as well:
 
 ```bash
---start 0 --end 28 --stride 3 --max_frames 10
+--depth_ratio 100 --depth_is_metric
 ```
 
-selects
+Use a different output directory for the new run.
+
+## Input Formats
+
+### Folder layout
+
+This layout is intended for inference without training-dataset preprocessing:
 
 ```text
-0, 3, 6, 9, 12, 15, 18, 21, 24, 27
+my_scene/
+├── images/
+│   ├── 000000.png
+│   ├── 000001.png
+│   └── 000002.png
+├── cameras/
+│   ├── 000000.txt
+│   └── 000002.txt
+├── depths/
+│   └── 000001.npy
+└── masks/
+    ├── 000000.npy
+    ├── 000001.npy
+    └── 000002.npy
 ```
 
-`end` is exclusive.
+Use:
 
 ```bash
---start 0 --end 270 --stride 10 --max_frames 24
+--image_folder my_scene/images
+--camera_folder my_scene/cameras
+--depth_folder my_scene/depths
+--mask_dir my_scene/masks
 ```
 
-selects 24 positions from 0 through 230. It does not include 240, 250 or 260
-because the frame cap is applied after striding.
+Only `--image_folder` is required for this input layout.
+No sibling camera, depth or mask directory is implicitly enabled.
 
-Explicit positions override start/end/stride/max_frames.
+Files are associated by frame stem, not by directory enumeration order.
 
-```bash
---frames 0 3 9 15 24 40
-```
+Common image formats are supported, including PNG and JPEG.
+Keep unrelated images out of the RGB directory, or set `--rgb_glob`.
 
-`--max_frames 0` removes the additional frame cap. This can substantially
-increase inference memory and runtime.
+### Processed layout
 
-### Prior coverage
-
-Camera and depth ratios use percentages in `inference.py`.
-
-| Setting | Meaning |
-|---|---|
-| `--camera_ratio 0 --depth_ratio 0` | RGB only |
-| `--camera_ratio 100 --depth_ratio 0` | RGB and cameras on every selected view |
-| `--camera_ratio 50 --depth_ratio 0` | Cameras on the first approximately half of the selected views |
-| `--camera_ratio 0 --depth_ratio 100` | RGB and depth observations |
-| `--camera_ratio 100 --depth_ratio 100` | RGB, cameras and depth observations |
-
-Ratios select a prefix using Python's rounding rule.
-
-```python
-indices = list(range(round(S * ratio / 100.0)))
-```
-
-For exact coverage, use explicit local window indices.
-
-```bash
---camera_indices 0 2 4 6 8 \
---depth_indices 1 5 9
-```
-
-Explicit indices override the corresponding ratio.
-Whenever camera priors are supplied, local view 0 must have a camera prior.
-
-Coverage is not input accuracy. A 100% depth-view ratio does not mean every
-pixel has valid observed depth.
-
-### Metric flags and output space
-
-These options have different responsibilities.
-
-| Option | Responsibility |
-|---|---|
-| `--pose_to_m` | Converts stored pose translations to metres |
-| `--depth_to_m` | Converts decoded depth values to metres |
-| `--pose_is_metric` | Declares that supplied pose scale is metric |
-| `--depth_is_metric` | Declares that supplied depth scale is metric |
-| `--scale auto/on/off` | Controls model construction and must match checkpoint keys |
-| `--pred_space auto/raw/metric` | Chooses which saved prediction archive is exported or viewed |
-
-For a scale-enabled checkpoint, use `--pred_space raw` when only relative
-geometry is wanted. Do not pass `--scale off` to a checkpoint containing
-the scale branch.
-
-Metric flags affect scale-token conditioning. Because that token
-participates in global attention, changing these flags can also affect
-raw geometry. Do not change them merely to switch display units.
-
-`auto` prefers the metric archive when one exists.
-
-### Depth limits
-
-New inference requires a depth upper limit when it reads supplied depth
-or separately loads diagnostic GT.
-
-| Dataset preset | Demo/evaluation upper limit in metres |
-|---|---:|
-| `tartanair_v2` | 500 |
-| `vkitti2` | 655 |
-| `tum` | 10 |
-| `c3vd` | 0.15 |
-
-Explicit arguments override presets.
-
-The VKITTI2 preset assumes centimetre-encoded PNG files and additionally
-sets
-
-```bash
---depth_template '{stem}_depth.png' --depth_png_scale 100
-```
-
-If your processed VKITTI2 depth is already stored in metre-valued NPY files,
-override the template.
-
-```bash
---dataset vkitti2 --depth_template '{stem}_depth.npy'
-```
-
-The configured cutoff is an evaluation policy, not a claim about the
-maximum physical depth or sensor range.
-
-Do not change benchmark thresholds based on observed performance.
-Sensitivity analyses should use separately named protocols and outputs.
-
-### Image-only folders
-
-An ordinary PNG folder can be used without camera or depth files.
-
-```bash
-python inference.py \
-  --scene_dir /path/to/images \
-  --rgb_glob '*.png' \
-  --rgb_suffix '.png' \
-  --checkpoint "$CKPT" \
-  --camera_ratio 0 \
-  --depth_ratio 0 \
-  --no_gt \
-  --out_dir outputs/paper_vis/my_images \
-  --pred_space raw \
-  --serve
-```
-
-Use an explicit RGB glob that excludes unrelated PNG files.
-
-## Processed input format
-
-### Full observations
+The CUT3R/OmniVGGT-style processed layout remains supported:
 
 ```text
 scene/
@@ -405,407 +539,508 @@ scene/
 ├── 000003_rgb.png
 ├── 000003_cam.npz
 ├── 000003_depth.npy
-└── ...
+└── 000003_mask.npy
 ```
 
-Default camera keys are
+Use:
+
+```bash
+--scene_dir /path/to/scene
+```
+
+In this mode, camera and depth coverage default to zero unless selected
+through ratios, indices, or an explicit observation source.
+
+GT discovery is controlled independently by `--gt_compare`.
+
+### Camera NPZ
+
+Default keys:
 
 ```text
-camera_pose          [4,4], OpenCV camera-to-world
+camera_pose          [3,4] or [4,4]
 camera_intrinsics    [3,3]
 ```
 
-Use `--pose_convention w2c` only if the stored matrices are world-to-camera.
-
-Depth must represent camera Z-depth, not Euclidean range along the ray.
-
-The optional mask file uses positive values for valid pixels.
-
-### Partial observations
-
-For model input, only selected prior views need their corresponding files.
+Default convention:
 
 ```text
-scene/
-├── 000000_rgb.png
-├── 000000_cam.npz
-├── 000003_rgb.png
-├── 000003_depth.npy
-├── 000006_rgb.png
-└── 000006_cam.npz
+OpenCV camera-to-world
++X right, +Y down, +Z forward
 ```
 
-For this three-view example
+Options:
 
 ```bash
---frames 0 1 2 --camera_indices 0 2 --depth_indices 1 --no_gt
+--pose_convention c2w
+--pose_key camera_pose
+--intrinsics_key camera_intrinsics
+--pose_to_m 1
 ```
 
-The indices refer to the selected-window order.
+Use `--pose_convention w2c` only for files actually storing world-to-camera
+matrices.
 
-Without `--no_gt`, the script separately attempts to load complete camera
-and depth targets for every selected view. Partial-input demos without
-complete diagnostic targets therefore need `--no_gt`.
+`--pose_to_m` multiplies stored translations to convert them to metres.
 
-### Depth decoding
+### Camera TXT
 
-NPY depth is interpreted as
+The reader accepts either:
+
+1. three rows of a `3×4` pose followed by three rows of `3×3` intrinsics; or
+2. four rows of a `4×4` pose followed by three rows of `3×3` intrinsics.
+
+Example of the six-row format:
 
 ```text
-loaded_depth * depth_to_m
+1 0 0 0
+0 1 0 0
+0 0 1 0
+1000 0 640
+0 1000 360
+0 0 1
 ```
 
-PNG depth is interpreted as
+Intrinsics must correspond to the original RGB resolution.
+The loader updates them for its processed image grid.
+
+### Depth
+
+Depth must be camera **Z-depth**, not Euclidean range along the viewing ray.
+
+NPY decoding:
 
 ```text
-loaded_pixel_value / depth_png_scale * depth_to_m
+depth = loaded_value * depth_to_m
 ```
 
-`depth_png_scale` must be explicitly positive for PNG depth.
+PNG decoding:
 
-This generic PNG reader does not decode every possible dataset format.
-In particular, bit-reinterpreted half-float PNG and linearly encoded depth
-PNG are different formats. Preprocess them correctly before use.
+```text
+depth = stored_pixel / depth_png_scale * depth_to_m
+```
 
-### Inspection
+Depth must be aligned with the full original RGB image.
+Invalid values are excluded using finite/positive checks, the configured
+far limit and any explicitly enabled file mask.
+
+The generic PNG reader does not decode every dataset-specific format.
+Bit-reinterpreted half-float PNG and integer-encoded depth PNG require
+different preprocessing.
+
+### Filename templates
+
+Standard names are detected automatically. Templates are optional:
+
+```bash
+--camera_template '{stem}_cam.npz'
+--depth_template '{stem}_depth.npy'
+--mask_template '{stem}_mask.npy'
+```
+
+Ambiguous candidates raise an error rather than selecting one silently.
+
+### Shared source conventions
+
+The current CLI uses the same pose convention, camera keys and unit-decoding
+settings for supplied observations and separately loaded diagnostic targets.
+
+Normalize sources beforehand if their conventions or units differ.
+For a direct prior/GT comparison, they must also describe the same world
+coordinate system.
+
+### Inspect without loading a model
 
 ```bash
 python inference.py \
   --inspect \
-  --dataset tartanair_v2 \
-  --scene_dir "$SCENE"
+  --scene_dir datasets/splits/c3vd_test/cecum_t4_a \
+  --dataset c3vd \
+  --mask_dir datasets/splits/c3vd_test/cecum_t4_a
 ```
 
-Inspection does not load a model. It reports file shapes and depth
-statistics, but does not establish the physical units or pose convention.
+Inspection reports selected frames, sizes, observation indices, mask files
+and depth statistics. It does not establish physical units or validate
+train/test membership.
 
-## Saved outputs and replay
+## Frame Selection and Prior Coverage
 
-A completed run can contain
+### Frame selection
+
+Source positions index the naturally sorted RGB list.
+They are not necessarily the integer IDs in filenames.
+
+```bash
+--start 0 --end 28 --stride 3 --max_frames 10
+```
+
+selects source positions:
+
+```text
+0, 3, 6, 9, 12, 15, 18, 21, 24, 27
+```
+
+`end` is exclusive. The frame cap is applied after striding.
+
+Explicit positions override the range options:
+
+```bash
+--frames 0 3 9 15 24 40
+```
+
+| Layout | Default stride | Default frame cap |
+|---|---:|---:|
+| `--image_folder` | 1 | Unlimited |
+| `--scene_dir` | 3 | 10 |
+
+`--max_frames 0` removes the frame cap.
+
+All selected views are passed to the model together. More views can increase
+GPU memory and runtime substantially; start with a small selection.
+
+### Observation selection
+
+Priority is:
+
+1. explicit `--camera_indices` / `--depth_indices`;
+2. explicit percentage ratios;
+3. automatic discovery for an explicitly supplied observation folder;
+4. otherwise no observations.
+
+| Setting | Meaning |
+|---|---|
+| `--camera_ratio 0 --depth_ratio 0` | No camera or depth observations |
+| `--camera_ratio 100 --depth_ratio 0` | Cameras on every selected view |
+| `--camera_ratio 0 --depth_ratio 100` | Depth on every selected view |
+| `--camera_ratio 100 --depth_ratio 100` | Cameras and depth on every selected view |
+
+Ratios are percentages in `[0,100]` and select a prefix using:
+
+```python
+indices = list(range(round(S * ratio / 100.0)))
+```
+
+An empty explicit index list disables that modality:
+
+```bash
+--depth_indices
+```
+
+Explicitly requested files must exist.
+Automatic folder discovery permits partial availability.
+
+If an automatically discovered depth folder yields no matching files,
+the script warns and continues with `D=0`.
+
+Metric declaration flags do not create observations:
+
+```bash
+--pose_is_metric
+--depth_is_metric
+```
+
+Check the printed indices or `inputs.npz` to see what was actually supplied.
+
+## Explicit Masks
+
+Enable file masks with one option:
+
+```bash
+--mask_dir /path/to/masks
+```
+
+Without this option, external mask files are not searched during new inference.
+
+### Contract
+
+- Every selected RGB view must have a corresponding mask.
+- `0` means invalid; positive values mean valid.
+- Masks must be finite, numeric, two-dimensional arrays.
+- Each mask must match the original RGB grid and spatial alignment.
+- Missing files or incompatible shapes raise an error.
+- Masks follow the RGB resize internally using nearest-neighbor sampling.
+
+There is no separate mask-resize switch.
+Matching dimensions alone do not prove that a cropped or rotated mask is aligned.
+
+### What the mask affects
+
+For a new run, the explicit validity mask is used for:
+
+- supplied-depth validity;
+- RGB export and preview support;
+- predicted-depth visualization support;
+- point-cloud display and export;
+- diagnostic comparison support;
+- measurement endpoint validation.
+
+Full numerical predicted-depth arrays remain available.
+The saved validity mask is separate from the predicted values.
+
+### Masking the model's RGB input
+
+By default, `--mask_dir` does not alter the RGB tensor sent to the model.
+
+To zero invalid RGB before inference:
+
+```bash
+--mask_dir /path/to/masks --mask_rgb_input
+```
+
+This changes model inputs and requires a new inference run.
+
+### Masks during replay
+
+New archives store processed pixel validity.
+Replay uses that saved support without needing the original mask directory.
+
+An additional replay mask:
+
+```bash
+python inference.py \
+  --saved_run outputs/demo/my_scene \
+  --mask_dir /path/to/masks \
+  --gt_compare none
+```
+
+is intersected with the saved support.
+
+It changes downstream output validity only. It cannot retroactively change
+the RGB or depth observations used by the original inference.
+
+### Mask provenance
+
+Distinguish between:
+
+- known camera/FOV masks;
+- manually specified regions;
+- predicted semantic masks;
+- masks derived from GT depth.
+
+A GT-derived mask is not a model-predicted sky mask.
+Using it to change model inputs introduces additional GT-derived information.
+
+The RGB black/white threshold filters are not part of this entry point.
+
+## Ground-Truth Comparisons
+
+Use:
+
+```bash
+--gt_compare auto
+--gt_compare none
+--gt_compare pose
+--gt_compare depth
+--gt_compare both
+```
+
+| Mode | Behavior |
+|---|---|
+| `auto` | Load available diagnostic cameras and depth |
+| `none` | Do not load diagnostic targets |
+| `pose` | Require camera targets for every selected view |
+| `depth` | Require depth targets for every selected view |
+| `both` | Require both target types for every selected view |
+
+`--no_gt` remains a compatibility alias for `--gt_compare none`.
+
+`auto` permits missing targets; it does not suppress malformed-file or
+invalid-unit errors.
+
+### Folder inputs: declare GT separately
+
+```bash
+python inference.py \
+  --image_folder my_scene/images \
+  --camera_folder my_scene/cameras_noisy \
+  --gt_camera_folder my_scene/cameras_gt \
+  --gt_depth_folder my_scene/depths_gt \
+  --checkpoint "$CKPT" \
+  --pose_is_metric \
+  --depth_ratio 0 \
+  --z_far 10 \
+  --gt_compare both \
+  --pred_space metric \
+  --out_dir outputs/demo/my_scene_compare
+```
+
+This supplies noisy cameras to the model while keeping GT cameras and depth
+separate for diagnostics.
+
+The input and GT camera folders may be the same when the supplied cameras
+really are GT.
+
+For a pose-only comparison:
+
+```bash
+--camera_folder my_scene/cameras \
+--gt_camera_folder my_scene/cameras \
+--gt_compare pose
+```
+
+### Processed scenes
+
+For `--scene_dir`, diagnostic sources default to the scene's camera and depth
+files. Separate GT folders can override those sources.
+
+### Important distinctions
+
+- `--depth_ratio 0` means no depth observations are supplied to the model.
+- `--gt_compare depth` or `both` may still load GT depth after inference.
+- `--gt_compare none` does not disable camera/depth observations already selected.
+- Diagnostic GT folders are registered when creating the run.
+- Replay uses the run's recorded sources and cached `targets.npz`.
+
+GT comparisons are demo diagnostics, not replacements for the fixed evaluator.
+
+## Outputs and Python Access
+
+### Run structure
 
 ```text
 run/
 ├── inputs.npz
 ├── predictions_raw.npz
-├── predictions_metric.npz
-├── targets.npz
+├── predictions_metric.npz        # scale-enabled checkpoints only
+├── targets.npz                   # when diagnostic targets are loaded
+├── targets_manifest.json         # provenance for newly cached targets
 ├── run.json
 └── assets/
-    ├── predictions_raw/
-    └── predictions_metric/
+    └── <prediction-stem>/
+        └── export_<timestamp>/
+            ├── rgb/
+            ├── depth_input/
+            ├── depth_gt/
+            ├── depth_pred_native/
+            ├── depth_pred/
+            ├── depth_compare/
+            ├── depth_float/
+            ├── valid_mask/
+            ├── pixel_support.npz
+            ├── cameras.npz
+            ├── cameras.json
+            ├── intrinsics_gt_prior_pred.png
+            ├── trajectory_pred_native.png
+            ├── trajectory_prior_vs_gt.png
+            ├── trajectory_gt_prior_pred_no_scale_fit.png
+            ├── trajectory_gt_prior_pred_sim3_DIAGNOSTIC.png
+            ├── trajectory_alignment.json
+            ├── diagnostic.json
+            ├── export_settings.json
+            └── pred_view/        # when viewing, measuring or exporting clouds
 ```
 
-- `inputs.npz` records the selected images, supplied priors, masks and indices.
-- `predictions_raw.npz` stores unscaled model outputs.
-- `predictions_metric.npz` is present when the scale branch is enabled.
-- `targets.npz` is created only when GT loading is requested and succeeds.
-- `run.json` stores arguments, checkpoint identity and inference metadata.
-- Assets are generated only when their required inputs are available.
+Some outputs depend on available observations, GT, geometry heads and
+non-degenerate trajectory support.
 
-`status=inference_complete` confirms the inference stage, not necessarily
-that every later visualization/export operation succeeded.
+Each export invocation creates a new directory so that files from different
+settings are not silently mixed.
 
-### Replay on the same machine
+### Prediction archive
 
-```bash
-RUN="outputs/paper_vis/af2e_C100_D100_zfar500"
+The standardized archive uses the selected-view dimension `S`:
 
-CUDA_VISIBLE_DEVICES="" python inference.py \
-  --saved_run "$RUN" \
-  --pred_space metric \
-  --no_export \
-  --conf_percentile 25 \
-  --max_points 1500000 \
-  --serve \
-  --port 8080
-```
-
-Replay does not load a model or rerun inference.
-It does not apply metric scaling again.
-
-Do not pass inference-only options during replay, including
-
-```text
---checkpoint --scene_dir --dataset --frames --start --end
---camera_ratio --depth_ratio --z_far --prc --scale
-```
-
-To change the input observations, start a new inference run.
-
-### Raw geometry
-
-```bash
-python inference.py \
-  --saved_run "$RUN" \
-  --pred_space raw \
-  --no_export \
-  --serve
-```
-
-Raw geometry is in arbitrary model units. It is not a new prediction from
-a scale-disabled model.
-
-### GT reconstruction
-
-Run this in another terminal.
-
-```bash
-python inference.py \
-  --saved_run "$RUN" \
-  --pred_space metric \
-  --view_source gt \
-  --no_export \
-  --max_points 1500000 \
-  --serve \
-  --port 8081
-```
-
-GT reconstruction uses GT depth, GT intrinsics and GT poses.
-
-Prediction reconstruction uses predicted depth, predicted intrinsics and
-predicted poses unless `--use_point_map` is specified.
-
-Two viewers are independently centered. Matching screenshot viewpoints
-does not perform inter-model geometric registration.
-
-### Point-head output
-
-```bash
-python inference.py \
-  --saved_run "$RUN" \
-  --pred_space metric \
-  --use_point_map \
-  --no_export \
-  --max_points 1500000 \
-  --serve
-```
-
-This is a different geometry source, not a repair of the predicted poses.
-GT mode does not support the point-head option.
-
-### A single portable prediction file
-
-```bash
-python inference.py \
-  --view_npz /path/to/predictions_metric.npz \
-  --no_export \
-  --serve
-```
-
-The selected file determines the output space, so omit `--pred_space`.
-A lone NPZ does not automatically provide GT comparisons.
-
-## Remote server viewing
-
-A local GPU user can skip this section.
-
-For a remote server, keep the default localhost binding and forward the
-port through SSH.
-
-Run on the local computer and keep the terminal open.
-
-```bash
-ssh -N \
-  -o ServerAliveInterval=30 \
-  -o ServerAliveCountMax=3 \
-  -o ExitOnForwardFailure=yes \
-  -L 8080:127.0.0.1:8080 \
-  -L 8081:127.0.0.1:8081 \
-  -p SSH_PORT USER@SERVER
-```
-
-Replace `SSH_PORT`, `USER` and `SERVER` with the actual SSH connection
-details. The SSH port is not the Viser port.
-
-On the server, run the replay command from the previous section.
-Open the forwarded address on the local computer.
-
-```text
-http://127.0.0.1:8080
-```
-
-Start with an explicit point cap. For example
-
-```bash
---max_points 500000 --conf_percentile 25
-```
-
-Increase it after confirming the connection and rendering are stable.
-
-A WebSocket disconnect does not uniquely identify a network problem.
-Also inspect
-
-- whether the Python process is still alive;
-- server stderr;
-- browser developer-console errors;
-- WebGL context loss or browser memory exhaustion;
-- SSH/proxy connection status;
-- whether a small point cloud works.
-
-Do not assume that a particular point count always transfers within a
-fixed number of seconds.
-
-## Download and replay locally
-
-Local replay preserves the same Python Viser GUI, including confidence
-controls, frame selection, camera navigation, screenshots and measurements.
-
-It removes the remote WebSocket transfer but does not remove browser,
-RAM or GPU rendering limits.
-
-### 1. Verify the bundle on the server
-
-```bash
-RUN="outputs/paper_vis/af2e_C100_D100_zfar500"
-
-ls -lh \
-  "$RUN/run.json" \
-  "$RUN/inputs.npz" \
-  "$RUN/targets.npz" \
-  "$RUN/predictions_raw.npz" \
-  "$RUN/predictions_metric.npz"
-
-python -c "import importlib.metadata as m; print(m.version('viser'))"
-```
-
-If GT is not needed, `--no_gt` during replay avoids loading targets.
-For GT viewing without the original dataset, transfer `targets.npz`.
-
-### 2. Transfer from the local terminal
-
-```bash
-mkdir -p vpggt_local/runs
-cd vpggt_local
-
-rsync -av --progress \
-  --exclude 'assets/' \
-  -e "ssh -p SSH_PORT" \
-  USER@SERVER:/root/autodl-tmp/vpggt/outputs/paper_vis/af2e_C100_D100_zfar500 \
-  runs/
-
-rsync -av --progress \
-  -e "ssh -p SSH_PORT" \
-  USER@SERVER:/root/autodl-tmp/vpggt/inference.py \
-  .
-```
-
-The resulting layout is
-
-```text
-vpggt_local/
-├── inference.py
-└── runs/
-    └── af2e_C100_D100_zfar500/
-        ├── inputs.npz
-        ├── targets.npz
-        ├── predictions_raw.npz
-        ├── predictions_metric.npz
-        └── run.json
-```
-
-`scp -r -P SSH_PORT` can be used when rsync is unavailable.
-Do not use `--delete` for this transfer.
-
-### 3. Install local dependencies
-
-Create a separate environment. Replace `SERVER_VISER_VERSION` with the
-version printed on the server.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-
-python -m pip install \
-  numpy pillow matplotlib \
-  "viser==SERVER_VISER_VERSION"
-```
-
-Linux/Windows CPU PyTorch example
-
-```bash
-python -m pip install torch==2.7.0 \
-  --index-url https://download.pytorch.org/whl/cpu
-```
-
-macOS example
-
-```bash
-python -m pip install torch==2.7.0
-```
-
-Optional GLB export
-
-```bash
-python -m pip install trimesh
-```
-
-Windows users can use a native Python environment or WSL. The shell
-commands shown here use Bash syntax.
-
-### 4. Start the local viewer
-
-```bash
-python inference.py \
-  --saved_run runs/af2e_C100_D100_zfar500 \
-  --pred_space metric \
-  --no_export \
-  --conf_percentile 25 \
-  --max_points 1500000 \
-  --serve
-```
-
-Open
-
-```text
-http://127.0.0.1:8080
-```
-
-No model weights or dataset directory are required when all requested
-replay inputs are in the bundle.
-
-To regenerate diagnostic PNGs locally, remove `--no_export`.
-This is optional; it is not required to open the viewer.
-
-To display all valid points, use `--max_points 0` after confirming the
-local machine can handle the scene.
-
-## Viewer controls
-
-| Control | Action |
+| Key | Shape / meaning |
 |---|---|
-| Drop lowest confidence (%) | Changes the confidence percentile threshold |
-| Point frames | Displays all frames or one selected frame |
-| Point budget | Enables/disables the configured positive display cap |
-| Point size / scene radius | Changes rendered point size |
-| Camera size / scene radius | Changes frustum size |
-| Show cameras | Hides/shows camera frustums |
-| Go to selected camera | Moves the viewing camera to a predicted/GT camera |
-| Reset overview | Restores the overview or supplied viewpoint |
-| Save screenshot | Saves PNG and viewing-camera metadata |
+| `images` | `[S,3,H,W]`, model-input RGB |
+| `depth` | `[S,H,W,1]`, camera Z-depth |
+| `depth_conf` | Per-pixel depth confidence |
+| `extrinsic` | `[S,3,4]`, OpenCV world-to-camera |
+| `intrinsic` | `[S,3,3]`, processed-grid intrinsics |
+| `world_points` | `[S,H,W,3]`, point-head output when available |
+| `world_points_conf` | Point-head confidence when available |
+| `frame_stems` | Frame identities |
+| `pixel_valid_mask` | `[S,H,W]`, saved explicit pixel support in new archives |
+| `original_size_wh` | Original image dimensions in new archives |
+| `units` | `m` or `arbitrary` |
+| `metric_applied` | Whether metric conversion has already been applied |
+| `metric_scaling_factor` | Model scale metadata when available |
 
-Clicking a frustum also jumps to that camera.
+The archive's `extrinsic` is W2C.
+The exported `cameras.npz` uses explicitly named C2W fields.
 
-If its image plane blocks the scene, turn off `Show cameras`.
+### Read results with NumPy
 
-Confidence is a model output used for ranking points. It is not guaranteed
-to be a calibrated probability of correctness or a semantic sky mask.
+```python
+import numpy as np
 
-The current code does not implement these OmniVGGT-demo flags
+path = "outputs/demo/my_scene/predictions_metric.npz"
 
-```text
---mask_sky
---background_mode
---no_frustum_images
---display_max_depth
+with np.load(path, allow_pickle=False) as data:
+    depth = data["depth"]
+    K = data["intrinsic"]
+    E = data["extrinsic"]
+    stems = data["frame_stems"]
+    units = str(data["units"].item())
+
+T_w2c = np.tile(np.eye(4, dtype=np.float64), (len(E), 1, 1))
+T_w2c[:, :3, :] = E
+T_c2w = np.linalg.inv(T_w2c)
+
+print("Depth:", depth.shape, units)
+print("Intrinsics:", K.shape)
+print("C2W poses:", T_c2w.shape)
+print("Frames:", stems.tolist())
 ```
 
-Do not copy them into a VPGGT command.
+### Camera exports
 
-## Metric output and measurements
+`cameras.npz` includes:
 
-### Scale is applied once
+```text
+pred_c2w_native
+pred_K
+pred_units
+camera_prior_index
+supplied_c2w_m
+supplied_K                  # when supplied cameras exist
+gt_camera_index
+gt_c2w_m
+gt_K                        # when GT cameras exist
+```
 
-For the learned scale factor `s`
+Supplied and GT arrays are indexed by their corresponding index arrays.
+
+These are numerical camera outputs, not the fitted trajectory coordinates
+used only for diagnostic plots.
+
+### Depth assets
+
+| Directory | Contents |
+|---|---|
+| `rgb/` | Processed model-input RGB, with explicit display support |
+| `depth_input/` | Actually supplied depth views |
+| `depth_gt/` | Diagnostic GT depth visualizations |
+| `depth_pred_native/` | Unaligned predicted depth on explicit valid support |
+| `depth_pred/` | Prediction displayed on GT-valid comparison support |
+| `depth_compare/` | RGB / GT / prediction panels |
+| `depth_float/` | Full numerical native predicted-depth arrays |
+| `valid_mask/` | Finite-positive predicted support intersected with explicit masks |
+
+For metric predictions, native and GT-comparison depth PNGs use a common
+GT-derived color range when available, but may use different support.
+
+For raw predictions, comparison panels use labeled per-frame median alignment.
+`depth_pred_native/` remains unaligned.
+
+Black pixels in a comparison PNG indicate the selected display support.
+They are not evidence of a predicted sky-segmentation head.
+
+## Metric Scale and Trajectory Alignment
+
+### Three different operations
+
+| Operation | Purpose |
+|---|---|
+| Raw → metric | Apply the model's predicted scale |
+| Coordinate-frame alignment | Place trajectories in comparable coordinates |
+| Metres → centimetres/millimetres | Change the displayed unit |
+
+These operations must not be conflated.
+
+### Metric scale is applied once
+
+For model-predicted scale `s`:
 
 ```text
 metric depth        = s * raw depth
@@ -813,163 +1048,542 @@ metric translations = s * raw translations
 metric pointmaps    = s * raw pointmaps
 ```
 
-Rotations and intrinsics are unchanged by this conversion.
+Rotations, intrinsics and confidence values are unchanged by this conversion.
 
-`predictions_metric.npz` is already scaled. Do not multiply its geometry
-or derived distances by `metric_scaling_factor` again.
+`predictions_metric.npz` is already converted.
+Do not multiply its depths, camera translations or measurements by the factor again.
 
-A metric unit declaration is not an accuracy guarantee.
+`--pred_space auto` prefers the metric archive when it exists.
+
+### Input metric declarations
+
+| Option | Responsibility |
+|---|---|
+| `--pose_to_m` | Convert stored pose translations |
+| `--depth_to_m` | Convert decoded depth values |
+| `--pose_is_metric` | Declare metric pose evidence for conditioning |
+| `--depth_is_metric` | Declare metric depth evidence for conditioning |
+| `--scale` | Match model construction to the checkpoint |
+| `--pred_space` | Select the saved output space |
+
+The metric flags affect model conditioning, not just unit labels.
+Do not change them merely to switch between raw and metric visualization.
+
+A metric output declaration is not a guarantee of metric accuracy.
+
+### Reading trajectory plots
+
+| Plot | Interpretation |
+|---|---|
+| `trajectory_pred_native.png` | Prediction in its native coordinate frame |
+| `trajectory_prior_vs_gt.png` | Available prior/GT trajectories under a common reference transform |
+| `trajectory_gt_prior_pred_no_scale_fit.png` | Metric prediction aligned by a reference camera pose; no GT scale fit |
+| `trajectory_gt_prior_pred_sim3_DIAGNOSTIC.png` | GT-fitted shape comparison with the first corresponding center fixed |
+
+Use the **no-scale-fit** plot when inspecting the model's metric trajectory.
+
+The Sim(3) diagnostic additionally fits rotation and scale to GT.
+Its fitted scale is not the model's `metric_scaling_factor`.
+
+The anchored Sim(3) diagnostic constrains the first corresponding camera
+center, not the camera orientation. It is skipped without sufficient
+non-collinear camera-center support.
+
+GT and supplied priors receive the same coordinate transform.
+A noisy prior's initial error is not removed by independently re-centering it.
+
+Plot filenames are stable identifiers; a plot contains only the sources
+actually available for that run.
 
 ### Scale diagnostics
 
-Relevant fields include
+Useful metadata includes:
 
-| Field | Meaning |
+```text
+run.json:
+    metric_scaling_factor
+    scale_prior_valid
+    scale_token_inputs
+
+diagnostic.json:
+    per_frame[*].median_alignment_factor_DIAGNOSTIC
+    per_frame[*].median_aligned_absrel_DIAGNOSTIC
+    per_frame[*].native_metric_absrel_DIAGNOSTIC
+
+trajectory_alignment.json:
+    metric_prediction
+    sim3_DIAGNOSTIC
+```
+
+Recorded normalization factors can remain nontrivial when a modality is not
+valid metric evidence. The model then uses its conditioning placeholder.
+
+Camera coverage is view-based.
+Scale-conditioning depth coverage is based on valid supplied pixels.
+
+Do not confuse these input statistics with prediction-dependent scale-loss
+targets.
+
+## Visualization and Replay
+
+The default workflow is headless export.
+Add `--serve` only when an interactive viewer is wanted.
+
+### Replay a saved run
+
+```bash
+RUN="outputs/demo/my_scene"
+
+python inference.py \
+  --saved_run "$RUN" \
+  --pred_space metric \
+  --gt_compare none \
+  --no_export \
+  --max_points 500000 \
+  --serve \
+  --port 8080
+```
+
+Replay:
+
+- does not load a checkpoint;
+- does not run a model forward pass;
+- does not apply metric scaling again;
+- preserves the saved numerical prediction archives.
+
+`--no_export` skips the standard RGB/depth/camera asset export.
+It does not itself disable GT loading; use `--gt_compare none` for that.
+
+### Regenerate diagnostic assets
+
+```bash
+python inference.py \
+  --saved_run "$RUN" \
+  --pred_space metric \
+  --gt_compare both
+```
+
+This uses cached targets or the original run's registered GT sources.
+No viewer is started.
+
+### Select raw geometry
+
+```bash
+python inference.py \
+  --saved_run "$RUN" \
+  --pred_space raw \
+  --gt_compare none \
+  --no_export \
+  --serve
+```
+
+Raw geometry is in arbitrary model units.
+It is not a new prediction from a scale-disabled model.
+
+### GT reconstruction
+
+```bash
+python inference.py \
+  --saved_run "$RUN" \
+  --pred_space metric \
+  --gt_compare both \
+  --view_source gt \
+  --no_export \
+  --max_points 500000 \
+  --serve \
+  --port 8081
+```
+
+This requires complete camera and depth targets for every selected view.
+
+`--view_source` selects geometry for the viewer, measurements and cloud export.
+It does not rewrite prediction archives.
+
+### Point-head reconstruction
+
+```bash
+python inference.py \
+  --saved_run "$RUN" \
+  --pred_space metric \
+  --gt_compare none \
+  --use_point_map \
+  --no_export \
+  --max_points 500000 \
+  --serve
+```
+
+This uses the point head rather than depth unprojection.
+It is a different geometry source, not a repair of predicted poses.
+
+### A portable prediction NPZ
+
+```bash
+python inference.py \
+  --view_npz /path/to/predictions_metric.npz \
+  --gt_compare none \
+  --no_export \
+  --serve
+```
+
+The file already selects the output space, so omit `--pred_space`.
+
+A lone prediction archive does not provide GT comparisons.
+New archives include processed masks and original image-size metadata.
+
+### Viewer controls
+
+| Control | Action |
 |---|---|
-| `metric_scaling_factor` | Predicted raw-to-metric factor |
-| `scale_prior_valid` | Whether each supplied modality is usable for metric conditioning |
-| `scale_token_inputs` | Recorded normalization factors, coverage and validity |
-| `median_alignment_factors_per_frame` | GT/pred depth median ratios |
-| `native_metric_absrel_per_frame_DIAGNOSTIC` | Unaligned metric depth errors |
-| `trajectory_sim3_DIAGNOSTIC` | GT-fitted shape diagnostic, not native metric accuracy |
+| Drop lowest confidence (%) | Filter by confidence percentile |
+| Point frames | Show all frames or one selected frame |
+| Point budget | Enable/disable the configured positive point cap |
+| Point size / scene radius | Adjust rendered point size |
+| Camera size / scene radius | Adjust camera frustums |
+| Show cameras | Hide/show camera frustums |
+| Go to selected camera | Navigate to the selected camera |
+| Reset overview | Restore the overview or saved viewpoint |
+| Save screenshot | Save a rendered PNG and viewpoint metadata |
+| Distance: processed-image pixels | Add a pixel-pair measurement |
 
-Recorded factors can remain nontrivial when the corresponding metric
-flag is false. In that case the encoder uses a placeholder rather than
-treating the recorded factor as valid metric evidence.
+Clicking a frustum also selects its viewpoint.
 
-Camera coverage is a provided-view fraction.
-Scale-encoder depth coverage is the valid supplied-pixel fraction over
-all S*H*W positions.
+Confidence is a model output used for ranking points.
+It is not necessarily a calibrated probability or semantic mask.
 
-Do not confuse input normalization factors with the prediction-dependent
-depth/pose scale targets used by the scale loss.
+### Remote server viewing
 
-### Reproducible pixel-pair measurement
+Keep the server bound to localhost and forward the port from your local computer:
 
-Specify
+```bash
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -L 8080:127.0.0.1:8080 \
+  -p SSH_PORT USER@SERVER
+```
+
+Keep that terminal open and visit:
+
+```text
+http://127.0.0.1:8080
+```
+
+The SSH port and viewer port are different settings.
+
+Running replay on a remote server saves inference time, but the point cloud
+still travels to the browser. It does not eliminate the network path.
+
+Start with a modest display cap, such as:
+
+```bash
+--max_points 100000
+```
+
+Then increase it after checking browser and connection stability.
+
+### Replay locally without CUDA
+
+Transfer:
+
+```text
+inference.py
+
+run/
+├── inputs.npz
+├── predictions_metric.npz
+├── run.json
+└── targets.npz             # only when GT is needed
+```
+
+Transfer the raw archive too if raw-space replay is wanted.
+Keep target provenance metadata when available.
+
+Example local environment:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+
+python -m pip install numpy pillow matplotlib viser
+```
+
+Optional GLB export:
+
+```bash
+python -m pip install trimesh
+```
+
+PyTorch is lazily imported by the model-execution path, not by the standalone
+NPZ replay path.
+
+For reproducible viewer behavior, record and match the tested Viser version.
+
+Run locally:
+
+```bash
+python inference.py \
+  --saved_run /path/to/run \
+  --pred_space metric \
+  --gt_compare none \
+  --no_export \
+  --max_points 500000 \
+  --serve
+```
+
+Local replay removes the remote WebSocket transfer.
+It does not remove local RAM, browser or graphics-rendering limits.
+
+## Measurements
+
+Measure the Euclidean distance between two image-associated 3D points:
 
 ```text
 frameA uA vA frameB uB vB
 ```
 
-Coordinates refer to the processed image grid, not the original image or
-browser screenshot.
+Coordinates refer to the **processed RGB grid**:
+
+- `frame`: selected-window index;
+- `u`: horizontal pixel coordinate;
+- `v`: vertical pixel coordinate.
+
+Example:
 
 ```bash
 python inference.py \
-  --saved_run "$RUN" \
+  --saved_run outputs/demo/my_scene \
   --pred_space metric \
+  --gt_compare none \
   --measure 0 180 210 0 340 210 \
-  --distance_unit cm \
-  --no_export \
-  --serve
-```
-
-For C3VD, `--distance_unit mm` may be more convenient.
-
-Use the same endpoints with GT reconstruction for a diagnostic comparison.
-
-```bash
-python inference.py \
-  --saved_run "$RUN" \
-  --pred_space metric \
-  --view_source gt \
-  --measure 0 180 210 0 340 210 \
-  --distance_unit cm \
+  --distance_unit m \
   --no_export
 ```
 
-The GUI also accepts endpoints and displays marked RGB previews.
+The coordinates above are illustrative. Inspect the processed RGB dimensions
+and choose endpoints on valid, reliable surfaces.
 
-Measurements
+Outputs include:
+
+```text
+pred_view/
+├── measurements.json
+└── measurement_images/
+    └── 000.png
+```
+
+Add `--serve` for interactive 3D annotations.
+Repeat `--measure` to add multiple pairs.
+
+### Units
+
+```text
+--distance_unit m
+--distance_unit cm
+--distance_unit mm
+```
+
+These only change display units:
+
+```text
+0.012 m = 1.2 cm = 12 mm
+```
+
+They do not improve measurement accuracy.
+
+Raw predictions remain in arbitrary units.
+Requesting millimetres does not supply a missing metric scale.
+
+### Geometry and validity
+
+By default, points are reconstructed from predicted Z-depth, intrinsics and poses.
+With `--use_point_map`, measurements use point-head geometry.
+
+Measurements:
 
 - use full numerical geometry, not the displayed point subset;
-- are Euclidean chord distances, not surface geodesics;
-- remain in arbitrary units for raw predictions;
-- may be invalid for moving objects measured across different frames;
-- must be labelled as estimates when derived from predictions.
+- reject endpoints outside explicit valid support;
+- require valid numerical point/depth and confidence values;
+- are straight-line chord distances, not surface geodesics;
+- can be unreliable for moving objects measured across different frames;
+- are labeled as estimates when derived from predictions.
 
-Positive finite depth at a pixel does not prove the pixel belongs to a
-reliable physical surface.
+A pixel-pair measurement is not a uniform image-wide scale bar.
 
-## Depth-image exports
-
-For a metric run with GT available, the two prediction PNG types use the
-same metric depth values and display range but different masks.
-
-| Directory | Contents |
-|---|---|
-| `rgb/` | Processed RGB |
-| `depth_input/` | Actually supplied depth views |
-| `depth_gt/` | Separate GT diagnostic targets |
-| `depth_pred_native/` | Unaligned numerical prediction colorized on its own valid support |
-| `depth_pred/` | Prediction shown on GT-valid support |
-| `depth_compare/` | RGB, GT and prediction comparison panels |
-| `depth_float/` | Native numerical predicted depth arrays |
-
-GT-invalid pixels in `depth_pred/` are rendered black.
-They are not predictions of a sky-segmentation head.
-
-For raw runs, `depth_pred/` comparison panels use explicitly labelled
-per-frame median alignment. `depth_pred_native/` remains unaligned.
-
-Consequently, the mask-only explanation applies to the metric case with
-a shared display range, not to every possible raw export.
-
-GT, input depth and predicted depth are different arrays even when exact
-full-coverage observations make their valid values closely related.
-
-For scientific figures, state whether the visualization uses
-
-- native prediction support;
-- supplied observation masks;
-- GT-valid support;
-- predicted semantic masks;
-- confidence filtering.
-
-Do not describe a GT validity mask as an inferred sky mask.
-
-## PLY and GLB export
+## PLY and GLB Export
 
 ```bash
 python inference.py \
-  --saved_run "$RUN" \
+  --saved_run outputs/demo/my_scene \
   --pred_space metric \
+  --gt_compare none \
   --no_export \
-  --conf_percentile 25 \
-  --max_points 1500000 \
+  --conf_percentile 0 \
+  --max_points 0 \
   --save_ply \
   --save_glb
 ```
 
-GLB export requires trimesh.
+`--max_points 0` means no display/export point cap.
+GLB export requires `trimesh`.
 
-Outputs are written under a new session directory inside
+Cloud files are written to:
 
 ```text
-<run>/assets/<prediction-stem>/pred_view_<timestamp>/
+<run>/assets/<prediction-stem>/export_<timestamp>/pred_view/
 ```
 
-Current exports contain point geometry and RGB.
-They do not contain the interactive Python GUI or measurement labels.
+Exports contain point geometry and RGB, not the Python GUI or measurement labels.
 
-The current PLY writer does not save confidence or frame IDs.
-Therefore a PLY exported after filtering cannot recover discarded points
-or reproduce the Viser confidence slider.
+The PLY writer does not store confidence or frame IDs.
+Filtered exports cannot recover discarded points or reproduce the complete
+confidence slider.
 
-GLB point-primitive support varies between viewers. For the same
-interactive experience, use the NPZ bundle and local Viser replay.
+GLB point-primitive support depends on the viewer.
+Use NPZ replay for the same interactive Viser workflow.
 
-Exports are created from the command-line display settings before serving.
-Changing a slider later does not automatically rewrite an already
-exported PLY/GLB.
+Cloud exports use command-line settings before the viewer starts.
+Changing a slider does not automatically rewrite an exported file.
 
-## Generating noisy camera-pose priors
+## Preparing a Small Example
+
+A processed scene can be converted into a folder-layout example by copying
+and renaming files. Camera NPZ files do not need to be converted to TXT.
+
+<details>
+<summary>Export ten C3VD views into a standalone example folder</summary>
+
+```bash
+SCENE="datasets/splits/c3vd_test/cecum_t4_a"
+EXAMPLE="example/c3vd_cecum_t4_a"
+
+python - "$SCENE" "$EXAMPLE" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+from inference import natural_key
+
+scene = Path(sys.argv[1]).resolve()
+output = Path(sys.argv[2]).resolve()
+positions = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27]
+
+if output.exists():
+    raise SystemExit(f"Choose a new example directory: {output}")
+
+rgb_paths = sorted(scene.glob("*_rgb.png"), key=natural_key)
+if not rgb_paths or max(positions) >= len(rgb_paths):
+    raise ValueError("Requested positions are outside the scene RGB list")
+
+plan = []
+for position in positions:
+    rgb = rgb_paths[position]
+    stem = rgb.name[:-len("_rgb.png")]
+
+    for folder, source_suffix, destination_suffix in (
+        ("images", "_rgb.png", ".png"),
+        ("cameras_gt", "_cam.npz", ".npz"),
+        ("depths_gt", "_depth.npy", ".npy"),
+        ("masks", "_mask.npy", ".npy"),
+    ):
+        source = scene / f"{stem}{source_suffix}"
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        destination = output / folder / f"{stem}{destination_suffix}"
+        plan.append((source, destination))
+
+for source, destination in plan:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+print("Created:", output)
+print("Original files were not modified.")
+PY
+```
+
+Run the example:
+
+```bash
+python inference.py \
+  --image_folder example/c3vd_cecum_t4_a/images \
+  --camera_folder example/c3vd_cecum_t4_a/cameras_gt \
+  --gt_camera_folder example/c3vd_cecum_t4_a/cameras_gt \
+  --gt_depth_folder example/c3vd_cecum_t4_a/depths_gt \
+  --mask_dir example/c3vd_cecum_t4_a/masks \
+  --checkpoint "$CKPT" \
+  --dataset c3vd \
+  --pose_is_metric \
+  --depth_ratio 0 \
+  --gt_compare both \
+  --pred_space metric \
+  --out_dir outputs/demo/c3vd_example
+```
+
+The converter copies data without changing its units or camera convention.
+It does not generate noisy priors.
+
+</details>
+
+Check dataset redistribution terms before committing images, depths or
+other dataset assets to a public repository.
+
+## Noisy Camera Priors
+
+A frozen prior archive is optional, not a prerequisite for inference.
+
+### Per-frame camera files
+
+Use existing noisy camera files directly:
+
+```bash
+--camera_folder my_scene/cameras_noisy \
+--gt_camera_folder my_scene/cameras_gt
+```
+
+The files follow the same camera format as clean observations.
+Folder names do not establish the noise model or its evaluation provenance.
+
+### Optional trajectory archive
+
+`--camera_prior_npz` accepts:
+
+```text
+stems    [N]
+c2w_m    [N,4,4]
+```
+
+Contract:
+
+- unique frame stems;
+- OpenCV camera-to-world poses;
+- translations already in metres.
+
+The archive overrides supplied poses.
+Intrinsics are still read from the selected per-frame camera files.
+
+Example:
+
+```bash
+python inference.py \
+  --scene_dir datasets/splits/c3vd_test/cecum_t4_a \
+  --camera_prior_npz /path/to/existing_noisy_prior.npz \
+  --camera_ratio 100 \
+  --depth_ratio 0 \
+  --pose_is_metric \
+  --checkpoint "$CKPT" \
+  --dataset c3vd \
+  --gt_compare both \
+  --pred_space metric \
+  --out_dir outputs/demo/c3vd_noisy
+```
+
+Reuse the actual prior data associated with an experiment when making
+matched comparisons. Record the seed, profile, severity, frame rate and
+trajectory scope if generating a new synthetic corruption.
 
 ### Training caches
 
-The training loader reads cached noisy pose versions from the annotation
-directory.
+The current Stage-1 training configuration requests:
 
 ```text
 noisy_extrinsics_v1.joblib
@@ -978,174 +1592,125 @@ noisy_extrinsics_v3.joblib
 noisy_extrinsics_v4.joblib
 ```
 
-The configured clean probability is 0.2. Otherwise one available noisy
-trajectory version is selected for the entire multi-view item.
+It uses a clean-prior probability of `0.2`.
+Otherwise, an available noisy version is selected for the multi-view item.
 
-The training configurations require the requested noisy caches to exist.
-Do not regenerate or overwrite caches used by completed experiments
-without creating a new experiment lineage.
-
-Check the local generator before running it.
+Inspect the generator before using it:
 
 ```bash
 python vpggt/scripts/generate_noisy_priors.py --help
 ```
 
-For the generator interface used in this project
+A generated version `5` is not automatically the formal evaluation corruption.
+The inference CLI does not currently read these training joblib caches directly.
 
-```bash
-python vpggt/scripts/generate_noisy_priors.py --n_versions 5
-```
+The demo's `--seed` controls display subsampling, not pose-noise generation.
 
-Versions 1–4 are requested by the current training configuration.
-A generated version 5 is not automatically the evaluation corruption.
+## Method
 
-Do not type square-bracket documentation syntax such as `[--overwrite]`
-into a shell. Only use an overwrite option after checking its help and
-backing up the existing caches.
+### Prior-aware refinement
 
-### Frozen noisy priors for the demo
+Geometric inputs can be useful even when they are imperfect.
+VPGGT studies how a VGGT-derived model can use camera observations during
+refinement rather than relying only on their earlier feature-level encoding.
 
-The demo consumes an NPZ with
+PRC provides explicit access to the available camera-prior state.
+It adds no trainable parameters by itself.
 
-```text
-stems    [N]
-c2w_m    [N,4,4]
-```
+### Prior-conditioned metric scale
 
-The pose convention is OpenCV camera-to-world with translations in metres.
-Intrinsics are still read from the scene camera files.
+Metric Global Attention conditions a global token on available pose/depth
+normalization statistics and predicts a shared metric factor.
 
-The following server-side example reuses the evaluator's scene loading
-and synthetic corruption functions. It corrupts the full trajectory before
-the demo selects its window.
+The scale conversion is applied consistently to depth, translations and
+pointmaps. It does not by itself impose geometric consistency between the
+separately predicted heads.
 
-```bash
-SCENE="datasets/processed/tartanair_v2/AbandonedFactory2/Easy/P000"
-PRIOR="outputs/frozen_priors/af2e_seed4242_level1.npz"
+<!-- FIGURE SLOT 2
+Replace the table below with:
+![Prior-aware refinement and metric scale](assets/method.png)
 
-python - "$SCENE" "$PRIOR" <<'PY'
-import json
-import sys
-from pathlib import Path
-import numpy as np
+Suggested panels:
+(a) prior dilution / why prior access matters;
+(b) PRC in camera refinement;
+(c) global scale token and one-time metric conversion.
 
-from eval.eval_prior_pose import load_scene, scene_key
-from vpggt.datasets.utils.sensor_noise import (
-    SENSOR_PROFILES,
-    scale_noise_profile,
-    corrupt_trajectory,
-)
+Use the actual architecture and notation from the paper.
+-->
 
-scene, output = sys.argv[1:]
-output = Path(output)
-metadata_path = output.with_suffix(".json")
+<table>
+<tr><td align="center">
+<br><br>
+<strong>Figure 2 — Prior-aware refinement and metric scale</strong><br>
+PRC in the camera head · metric conditioning in global attention
+<br><br>
+<em>Method figure will be added here.</em>
+<br><br>
+</td></tr>
+</table>
 
-if output.exists() or metadata_path.exists():
-    raise SystemExit("Refusing to overwrite frozen prior files")
+### Qualitative results
 
-frames, c2w, intrinsics, ids = load_scene(scene)
-stems = [Path(rgb).name.rsplit("_rgb", 1)[0] for rgb, _ in frames]
+<!-- FIGURE SLOT 3
+Replace the table below with:
+![VPGGT qualitative results](assets/qualitative_results.png)
 
-seed = 4242
-fps = 10.0
-level = 1.0
-profile_name = "inertial_consumer"
-profile = scale_noise_profile(SENSOR_PROFILES[profile_name], level)
+Suggested panels:
+- RGB / predicted metric depth / GT depth;
+- GT / supplied prior / prediction trajectory without GT scale fitting;
+- colored point cloud with declared mask and confidence settings.
 
-rng = np.random.default_rng([seed, scene_key(scene), 1])
-noisy = corrupt_trajectory(
-    c2w.copy(),
-    profile,
-    default_dt=1.0 / fps,
-    rng=rng,
-    sample_grade=False,
-)
-noisy = np.asarray(noisy, dtype=np.float64)
+Use held-out scenes for held-out generalization examples.
+State whether priors are exact or corrupted and whether depth was supplied.
+Keep Sim(3)-aligned shape results in a separately labeled panel.
+-->
 
-if noisy.shape != c2w.shape or not np.isfinite(noisy).all():
-    raise RuntimeError("Invalid corrupted trajectory")
-if len(stems) != len(set(stems)):
-    raise RuntimeError("Duplicate frame stems")
+<table>
+<tr><td align="center">
+<br><br>
+<strong>Figure 3 — Geometry, depth and camera comparisons</strong><br>
+Native metric outputs with clearly identified observations and GT
+<br><br>
+<em>Qualitative results will be added here.</em>
+<br><br>
+</td></tr>
+</table>
 
-output.parent.mkdir(parents=True, exist_ok=True)
-with output.open("xb") as f:
-    np.savez_compressed(
-        f,
-        stems=np.asarray(stems),
-        c2w_m=noisy,
-    )
-
-with metadata_path.open("x", encoding="utf-8") as f:
-    json.dump({
-        "scene": str(Path(scene).resolve()),
-        "seed": seed,
-        "fps": fps,
-        "profile_name": profile_name,
-        "level": level,
-        "profile": profile,
-        "sample_grade": False,
-        "scope": "full trajectory before window selection",
-    }, f, indent=2, default=str)
-
-print(output)
-PY
-```
-
-This uses the evaluator's canonical-scene identity assumptions.
-Run it from the repository root with the expected dataset layout.
-
-Then run a new demo
-
-```bash
-python inference.py \
-  --scene_dir "$SCENE" \
-  --checkpoint "$CKPT" \
-  --dataset tartanair_v2 \
-  --frames 0 3 6 9 12 15 18 21 24 27 \
-  --camera_ratio 100 \
-  --depth_ratio 0 \
-  --camera_prior_npz "$PRIOR" \
-  --pose_is_metric \
-  --out_dir outputs/paper_vis/af2e_noisy_C100_D0 \
-  --pred_space metric \
-  --serve
-```
-
-For other datasets, use the corresponding profile and nominal frame rate
-from the frozen evaluation manifest. Do not change only the dataset name
-while retaining an unrelated corruption profile.
-
-The demo `--seed` controls display subsampling. It does not generate pose
-noise.
+See the paper for the experimental protocols, results and limitations.
 
 ## Training
 
-### Before training
+### Data and configuration
 
-Verify
+The provided Stage-1 configuration uses:
 
-- the resolved training configuration;
-- the actual annotation-cache paths;
-- clean and corrupted pose-cache availability;
-- dataset units and validity masks;
-- initialization checkpoint identity;
-- output experiment directory;
-- number of GPUs and gradient accumulation;
-- the intended PRC and scale settings.
+```text
+datasets/splits/tartanair_v1_train
+datasets/splits/vkitti2_train
+datasets/splits/tum_train
+datasets/splits/c3vd_train
+```
 
-With `use_cache=True`, changing include/exclude arguments does not rebuild
-the existing annotation cache.
+Annotation caches are configured separately under `datasets/annotations/`.
 
-Do not run split/cache rebuilding tools against completed experiments
-without preserving the original manifests and files.
+Before training, check:
 
-### Stage 1
+- resolved dataset and annotation-cache paths;
+- clean and noisy prior availability;
+- image/depth/pose conventions and units;
+- initialization checkpoint;
+- PRC and scale configuration;
+- GPU count, accumulation and experiment directory.
 
-The supplied stage-1 recipe uses three GPUs, 24 nominal image slots per
-GPU, accumulation 4 and two epochs.
+With `use_cache=True`, changing include/exclude settings does not rebuild
+existing annotation caches.
 
-C1
+### Stage 1: matched C1 and C2 training
+
+The supplied recipe uses three GPUs, 24 nominal image slots per GPU,
+gradient accumulation 4 and two epochs.
+
+C1:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2 \
@@ -1157,7 +1722,7 @@ accelerate launch \
   --config configs/abl_C1_omnivggt_noisy.py
 ```
 
-C2
+C2:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2 \
@@ -1170,20 +1735,18 @@ accelerate launch \
 ```
 
 C1 disables PRC; C2 enables it.
-Use distinct experiment names for new runs and preserve the resolved config.
 
-Changing the GPU count changes the execution configuration and may change
-the number of optimizer updates. Do not describe a two-GPU launch as a
-reproduction of the three-GPU recipe without checking the resulting
-schedule and batch accounting.
+Changing the GPU count changes the execution configuration.
+Check optimizer-update and batch accounting before describing a different
+launch as the same training recipe.
 
-### Stage 2
+### Stage 2: metric-scale training
 
-The supplied scale recipe starts from C2 weights and jointly trains the
-existing network and scale branch.
+The supplied scale recipe initializes from C2 and jointly trains the
+existing network and scale branch:
 
 ```bash
-C2_CKPT="outputs/abl-C2-prc-full-g3-b24a4-alloc1/checkpoint-epoch-2/model.safetensors" \
+C2_CKPT="/path/to/C2/model.safetensors" \
 VPGGT_SCALE_TAG="new_experiment_tag" \
 CUDA_VISIBLE_DEVICES=0,1,2,3 \
 accelerate launch \
@@ -1194,28 +1757,23 @@ accelerate launch \
   --config configs/abl_scale.py
 ```
 
-Main settings in `abl_scale.py`
-
-| Setting | Value |
+| Setting | Supplied recipe |
 |---|---:|
-| GPUs in the supplied recipe | 4 |
+| GPUs | 4 |
 | Nominal image slots per GPU | 24 |
-| Accumulation | 3 |
+| Gradient accumulation | 3 |
 | Epochs | 2 |
-| Backbone/geometric-head LR | 1e-5 |
-| Patch-embedding LR | 5e-6 |
-| Scale-branch LR | 2e-5 |
-| Warmup | 500 steps |
+| Backbone/geometric-head LR | `1e-5` |
+| Patch-embedding LR | `5e-6` |
+| Scale-branch LR | `2e-5` |
+| Warmup steps | 500 |
 | Final cosine LR multiplier | 0.1 |
 | Scale-loss weight | 1 |
 | Minimum depth target support | 100 pixels |
 
-The metric GT, pose-prior and depth-prior flags are enabled in this config.
+The metric GT, pose-prior and depth-prior flags are enabled in this recipe.
 
-The zero-initialized conditioning projection should not be confused with
-zero-initialization of the entire scale branch.
-
-Useful scale diagnostics include
+Useful diagnostics include:
 
 ```text
 scale_supervised_samples
@@ -1227,60 +1785,74 @@ scale_input_pose_fraction
 scale_input_depth_fraction
 ```
 
-A config enabling scale loss is not a substitute for checking that the
-training logs contain valid supervised samples.
+Enabling scale loss in a configuration is not a substitute for checking
+that training contains valid scale-supervised samples.
 
 ### Resume
 
-Use checkpoints containing the progress metadata written by the training
-script.
-
-The script validates world size, accumulation, refinement count and other
-resume settings. Do not infer progress from a checkpoint directory name.
+Use checkpoints containing the progress metadata saved by the training script.
+The resume checks cover execution settings such as world size, accumulation
+and refinement count.
 
 For scale-stage resume, `abl_scale.py` reads `VPGGT_SCALE_RESUME`.
-Keep the original run configuration and follow the script's resume checks.
+
+Preserve the resolved configuration; checkpoint directory names alone do
+not establish training progress.
 
 ## Evaluation
 
-### Stage-1 protocol
+### Scope
 
-`eval/eval_prior_pose.py` implements the supplied v3.5 pose and
+`inference.py` is a demo, export and replay tool.
+
+`eval/eval_prior_pose.py` implements the supplied Stage-1 v3.5 pose and
 scale-aligned-depth protocol.
 
-It does not evaluate the full scale-enabled checkpoint.
-Do not pass the Stage-2 checkpoint to this evaluator and remove its scale
-keys merely to make loading succeed.
+**Do not pass a full Stage-2 scale-enabled checkpoint to the Stage-1 evaluator
+and remove scale keys merely to make loading succeed.**
 
-The manifest is
+Native metric demo diagnostics are not a replacement for a declared
+metric benchmark protocol.
+
+### Current manifest
 
 ```text
 configs/eval_stage1_domains.txt
 ```
 
-Its columns are
+Columns:
 
 ```text
-role name root profile fps z_far has_imu png_divisor
+role name data_root noise_profile fps z_far has_imu png_depth_divisor
 ```
 
-The current manifest contains `dev` rows.
-`RUN_TEST=1` requires actual `final` rows and is not automatically supported
-by a dev-only manifest.
+Current entries:
 
-### Dry run first
+| Role | Name | Data root | Noise profile | FPS | z_far |
+|---|---|---|---|---:|---:|
+| dev | v2 | `datasets/processed/tartanair_v2` | `inertial_consumer` | 10 | 500 |
+| dev | vkitti-eval | `datasets/splits/vkitti2_test` | `odometric_wheel` | 10 | 655 |
+| dev | tum-eval | `datasets/splits/tum_test` | `inertial_handheld` | 30 | 10 |
+| dev | c3vd-eval | `datasets/splits/c3vd_test` | `em_tracker` | 30 | 0.15 |
+
+The `dev` role is a suite grouping, not a synonym for the training split.
+
+The current manifest contains no `final` rows.
+`RUN_TEST=1` requires the corresponding final-scope manifest entries.
+
+For historical experiments, use their saved manifest snapshots rather
+than assuming the current file was used.
+
+### Dry run
 
 ```bash
-C2="outputs/abl-C2-prc-full-g3-b24a4-alloc1/checkpoint-epoch-2/model.safetensors"
+C2="/path/to/C2/model.safetensors"
 
 DRY_RUN=1 EVAL_PART=main \
 bash vpggt/scripts/eval_suite.sh \
   C2 "$C2" "--use_prior_init" \
   outputs/bench_stage1_new/abl
 ```
-
-This prints commands and checks the declared inputs without running model
-inference.
 
 ### Released-weight problem study
 
@@ -1289,16 +1861,16 @@ BENCH_ROOT=outputs/bench_stage1_new \
 bash vpggt/scripts/eval_problem.sh
 ```
 
-The supplied script evaluates released OmniVGGT weights through the local
-adapter with PRC off, then A1 with PRC on.
+This evaluates the released OmniVGGT weights through the local adapter
+with PRC off, then A1 with PRC on.
 
 It does not automatically run every external baseline.
 
 ### Trained C1 and C2
 
 ```bash
-C1="outputs/abl-C1-omnivggt-noisy-g3-b24a4-alloc1/checkpoint-epoch-2/model.safetensors"
-C2="outputs/abl-C2-prc-full-g3-b24a4-alloc1/checkpoint-epoch-2/model.safetensors"
+C1="/path/to/C1/model.safetensors"
+C2="/path/to/C2/model.safetensors"
 
 EVAL_PART=main CUDA_VISIBLE_DEVICES=0 \
 bash vpggt/scripts/eval_suite.sh \
@@ -1309,17 +1881,17 @@ bash vpggt/scripts/eval_suite.sh \
   C2 "$C2" "--use_prior_init" outputs/bench_stage1_new/abl
 ```
 
-Use the same frozen manifest and evaluator revision for matched comparisons.
+Use matching manifests, corruption settings, windows and evaluator revisions.
 
-### Additional suites
+### Additional controls
 
-Supported `EVAL_PART` values are
+Supported `EVAL_PART` values:
 
 ```text
 main robust core stress all
 ```
 
-Other controls include
+Other controls include:
 
 ```text
 EVAL_MANIFEST
@@ -1334,12 +1906,16 @@ VIS_SCENES
 WANDB_EVAL
 ```
 
-Defaults and accepted values are defined in `eval_suite.sh`.
+Accepted values and defaults are defined in `eval_suite.sh`.
 
-Unlike the demo, evaluator coverage ratios use fractions in [0,1], not
-percentages in [0,100].
+**Coverage units differ:**
 
-### Tables and read-only analysis
+```text
+inference.py:             percentages in [0,100]
+Stage-1 evaluator:        fractions in [0,1]
+```
+
+### Tables and analysis
 
 ```bash
 python eval/make_tables.py \
@@ -1347,7 +1923,7 @@ python eval/make_tables.py \
   --out outputs/bench_stage1_new/tables
 ```
 
-For the released-weight problem study
+Released-weight problem study:
 
 ```bash
 python eval/analyze_problem.py \
@@ -1358,125 +1934,161 @@ python eval/analyze_problem.py \
 ```
 
 Use the actual released checkpoint hash if it differs.
-`analyze_problem.py` is scoped to the released OmniVGGT/A1 comparison.
 
-Published rows should retain
-
-- checkpoint hash;
-- evaluator revision;
-- input and window identities;
-- coverage settings;
-- corruption seed and profile;
-- depth validity and alignment rules;
-- failure records;
-- raw pair/frame measurements.
-
-Archive superseded runs outside every recursively scanned benchmark root.
-A directory named `_superseded` is not automatically ignored.
-
-Do not delete raw records merely because a newer run exists.
+Retain raw records and failure cases.
+Archive superseded runs outside recursively scanned benchmark roots.
 
 ## Troubleshooting
 
-### A flag is reported as a command
+### The script reports `inference_complete`, but export failed
+
+That status records completion of the model-inference stage.
+A later GT-loading or export error does not necessarily invalidate saved predictions.
+
+Fix the export issue and use `--saved_run`; do not automatically rerun the model.
+
+### A depth folder was supplied, but depth indices are empty
+
+Automatic discovery found no matching depth files.
+
+Check:
+
+- directory existence;
+- frame stems;
+- filename template;
+- supported `.npy` / `.png` format.
+
+The script warns and continues with `D=0` in automatic mode.
+Use `--depth_ratio 100` for strict full-depth coverage.
+
+### GT is absent from the plots
+
+For folder inputs, provide `--gt_camera_folder` and/or `--gt_depth_folder`
+when creating the run, and select an appropriate `--gt_compare` mode.
+
+An input camera folder is not automatically a diagnostic GT folder.
+
+### A mask directory is missing
+
+An explicit `--mask_dir` is strict.
+Create the correct mask files or omit the option when masks are not intended.
+
+Do not replace an FOV mask with a near-black RGB threshold.
+
+### The trajectory starts do not all coincide
+
+Check which plot you are viewing and the corresponding
+`trajectory_alignment.json`.
+
+The no-scale-fit metric plot uses a reference camera pose.
+The Sim(3) shape diagnostic fixes the first corresponding GT/prediction center
+while fitting rotation and scale.
+
+A noisy supplied prior may legitimately retain a different initial center.
+
+### The viewer connects and disconnects
+
+A disconnect alone does not identify the cause.
+
+Check the Python process, server errors, SSH/proxy state, browser console,
+WebGL context and available memory.
+
+Try a smaller display cap or local replay.
+
+Viser `persistent messages` counts retained state messages, not points,
+transferred megabytes or remaining download progress.
+
+### Only camera frustums are visible
+
+Try:
+
+1. hiding cameras;
+2. selecting one point frame;
+3. increasing point size;
+4. reducing the display cap;
+5. inspecting depth, coordinates and confidence numerically.
+
+Do not infer the cause from the dataset name alone.
+
+### Metric output is missing
+
+Check that the run completed and that the checkpoint contains the scale branch.
+
+Use `--pred_space raw` for a checkpoint without metric output.
+Do not initialize missing scale weights randomly at inference.
+
+### Replay tries to access the original dataset
+
+Use `--gt_compare none` when GT is unnecessary.
+
+For portable GT comparison or GT reconstruction, transfer complete
+`targets.npz` together with the run bundle.
+
+### xFormers is unavailable
+
+A warning alone does not establish incorrect predictions.
+Inspect subsequent errors and actual runtime/memory before changing the
+experiment environment.
+
+### A removed flag is rejected
+
+These are not supported by the current entry point:
+
+```text
+--mask_black_bg
+--mask_white_bg
+--display_mask_dir
+--display_mask_template
+--display_mask_resize
+--mask_sky
+--background_mode
+--no_frustum_images
+--display_max_depth
+```
+
+Use `--mask_dir` and, when needed, `--mask_template`.
+
+### A shell flag is reported as a command
 
 Every continued shell line must end with `\`, with no trailing comment or
 other characters after it.
 
-Correct
+### Thread environment variables are malformed
+
+Use valid values for the diagnostic process:
 
 ```bash
-python inference.py \
-  --saved_run "$RUN" \
-  --serve \
-  --port 8080 \
-  --max_points 1500000
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+python inference.py --help
 ```
 
-### NameError for DATASET_PRESETS
+## Reproducibility and Limitations
 
-Define `DATASET_PRESETS` at module scope, not inside `make_parser()`.
+- PRC does not guarantee that every supplied prior is preserved or improved.
+- A shared output scale does not guarantee consistency between the camera,
+  depth and pointmap heads.
+- Exact full-coverage priors are oracle-conditioned inputs.
+- Full-coverage exact-depth experiments test observation preservation rather
+  than RGB-only depth estimation.
+- GT-fitted Sim(3) and median-aligned depth results are shape diagnostics,
+  not native metric accuracy.
+- Demo and benchmark preprocessing may differ; compare actual input tensors
+  before mixing their scores.
+- Depth cutoffs are protocol settings, not sensor-range claims.
+- GT-derived masks, known FOV masks and predicted semantic masks are different
+  information sources.
+- Train/test claims require actual scene/cache membership checks, including
+  the scale-training stage.
+- This repository provides geometric inference and analysis tools, not a
+  complete online SLAM or world-model system.
 
-### Only run.json exists
+For reported results, preserve checkpoint identity, code revision, resolved
+configuration, frame identities, supplied observation indices, noise
+provenance, unit conventions, validity rules and alignment methods.
 
-Inspect
+## Citation
 
-```bash
-cat "$RUN/run.json"
-```
-
-If its status is `failed`, inference may have stopped before writing input
-or prediction archives. Fix the recorded error and use a new output
-directory. Do not assume this is a path problem.
-
-### Depth color range is extremely large
-
-Inspect the actual supplied depth and its validity mask.
-A large finite value can pass a finite/positive-only check.
-
-A display-range change does not repair contaminated model inputs.
-Preserve the original run as a diagnostic and rerun with the correct
-input depth policy.
-
-### Only camera frustums are visible
-
-Try these separately
-
-1. Hide cameras.
-2. Select a single point frame.
-3. Increase point size.
-4. Reduce the point cap for transfer/rendering diagnostics.
-5. Inspect numerical depth, point coordinates and confidence.
-6. Compare raw and metric archives from the same run.
-7. Check browser console and server errors.
-
-Do not infer the cause from the dataset name alone.
-
-### Different frames do not align
-
-Depth accuracy and pose accuracy are separate.
-Inspect per-frame clouds, camera errors and point-head output.
-A good single-frame depth panel does not establish a consistent multi-view
-reconstruction.
-
-### Metric output is missing
-
-Check whether inference completed and whether the checkpoint actually
-contains the scale branch.
-Use `--pred_space raw` for a no-scale checkpoint.
-
-### Replay needs remote data
-
-Transfer `targets.npz` if GT is requested.
-Otherwise use `--no_gt`, or view a single prediction NPZ.
-
-### xFormers warning
-
-A warning is not itself evidence of incorrect predictions.
-Keep the tested environment, inspect subsequent errors and measure actual
-runtime/memory before changing attention dependencies.
-
-## Reproducibility and reporting
-
-The demo and benchmark can differ in cropping, resize implementation,
-depth thresholds and masks. Compare actual tensors before mixing their
-scores.
-
-Training depth preprocessing includes dataset-specific invalidation and
-percentile thresholding. Evaluation uses its declared fixed support.
-A percentile operation with tied values does not necessarily remove
-exactly 2% of pixels.
-
-C3VD's published Z-depth representation is clamped to 100 mm.
-The current protocol retains valid encoded values under the configured
-0.15 m upper limit. Near-cap sensitivity should be reported as a separate
-analysis rather than silently changing the benchmark.
-
-Full-coverage exact-prior experiments are oracle-conditioned tests.
-Unseen-scene claims should be supported by actual split and training-cache
-audits, including the scale-training stage.
-
-## 🤝 Citation
+If you use VPGGT in your research, please cite:
 
 ```bibtex
 @article{wu2026vpggt,
@@ -1490,14 +2102,26 @@ audits, including the scale-training stage.
 }
 ```
 
-## 📄 License
+## License
 
-MIT License — see [LICENSE](LICENSE).
+Project code is provided under the MIT License; see [LICENSE](LICENSE).
 
+Third-party code, pretrained checkpoints and datasets retain their respective
+licenses. Refer to the applicable model card and dataset terms rather than
+assuming that the project code license covers every artifact.
 
-## 🙏 Acknowledgments
+## Acknowledgments
 
-- [VGGT](https://github.com/facebookresearch/vggt) — Visual Geometry Grounded Transformer (Meta AI)
-- [OmniVGGT](https://github.com/Livioni/OmniVGGT-official) — Omni-modality extension of VGGT
-- [CUT3R](https://github.com/CUT3R/CUT3R) — Training pipeline and dataset preprocessing
-- [viser](https://github.com/nerfstudio-project/viser) — 3D visualization server
+VPGGT builds on the work and open-source contributions of:
+
+- [VGGT](https://github.com/facebookresearch/vggt)
+- [OmniVGGT](https://github.com/Livioni/OmniVGGT-official)
+- [CUT3R](https://github.com/CUT3R/CUT3R)
+- [Viser](https://github.com/nerfstudio-project/viser)
+
+We also appreciate
+[MapAnything](https://github.com/facebookresearch/map-anything)
+as a reference for accessible inference documentation and presentation.
+
+Contributions that improve reproducibility, input adapters, documentation
+and test coverage are welcome.
