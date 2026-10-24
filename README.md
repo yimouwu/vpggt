@@ -18,8 +18,7 @@
   <a href="https://www.surgery.cuhk.edu.hk/profile.asp?alias=lizheng">Zheng Li</a><sup>†</sup>
 </p>
 
-<p>The Chinese University of Hong Kong<br>
-<sup>†</sup> Corresponding authors</p>
+<p>The Chinese University of Hong Kong &nbsp;&nbsp;·&nbsp;&nbsp; <sup>†</sup>&nbsp;Corresponding authors</p>
 
 </div>
 
@@ -38,9 +37,8 @@ with:
 Camera observations contain intrinsics and poses together. Observations
 may be supplied on all views or only selected views.
 
-<!-- FIGURE: replace with your overview image.
-![VPGGT overview](assets/teaser.png)
--->
+![VPGGT overview](assets/VPGGT_overview.png)
+
 
 If VPGGT is useful for your work, consider giving this repository a star ⭐
 and citing our paper.
@@ -332,7 +330,7 @@ VPGGT builds on the work and open-source contributions of:
 - [Viser](https://github.com/nerfstudio-project/viser)
 
 We also appreciate
-[MapAnything](https://github.com/facebookresearch/map-anything)
+[MapAnything](https://github.com/facebookresearch/map-anything), [PoW3R](https://github.com/naver/pow3r), [DUSt3R](https://github.com/naver/dust3r), [VGGT-Ω](https://github.com/facebookresearch/vggt-omega), [VGGSfM](https://github.com/facebookresearch/vggsfm), [PoseDiffusion](https://github.com/facebookresearch/PoseDiffusion)
 as a reference for accessible inference documentation and presentation.
 
 Contributions that improve reproducibility, input adapters, documentation
