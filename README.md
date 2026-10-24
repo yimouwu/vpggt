@@ -1,7 +1,6 @@
 <div align="center">
 
-<h1>Deep Prior Learning for Embodied Perception</h1>
-<h2>VPGGT</h2>
+<h1>VPGGT: Deep Prior Learning for Embodied Perception</h1>
 
 <p><strong>3D perception from images and optional geometric priors, with learned metric scale.</strong></p>
 
