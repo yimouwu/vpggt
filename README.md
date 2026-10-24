@@ -1,13 +1,6 @@
 <div align="center">
 
-<h1>Deep Prior Learning for Embodied Perception</h1>
-<h2>VPGGT</h2>
-
-<p>
-  <strong>
-    Prior-aware 3D perception from images, camera observations and depth.
-  </strong>
-</p>
+<h1>VPGGT: Deep Prior Learning for Embodied Perception</h1>
 
 <p>
   <a href="https://arxiv.org/abs/2610.05531v1">
@@ -35,8 +28,7 @@
   <a href="https://www.surgery.cuhk.edu.hk/profile.asp?alias=lizheng">Zheng Li</a><sup>†</sup>
 </p>
 
-<p>The Chinese University of Hong Kong</p>
-<p><sup>†</sup> Corresponding authors</p>
+<p>The Chinese University of Hong Kong &nbsp;&nbsp;·&nbsp;&nbsp; <sup>†</sup>&nbsp;Corresponding authors</p>
 
 <p>
   <a href="#quick-start">Quick Start</a> ·
