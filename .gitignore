@@ -158,5 +158,8 @@ datasets_preprocess/src/
 
 Architecture_Ablations_Candidates__and__Design_docs/eval/_legacy/
 eval/_legacy/
+# Internal-only folders: kept locally, excluded from the public repo
+Architecture_Ablations_Candidates__and__Design_docs/
+_legacy_inference/
 
 wandb/
