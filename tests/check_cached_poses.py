@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval"))
 import eval_prior_pose as E
-from audit_cached_poses import orient_stitch
+from audit_cached_poses import orient_stitch, crossed_stitch
 from cache_pose_subset import check_errors
 from vpggt.heads.camera_head import CameraHead
 from vpggt.utils.rotation import quat_to_mat
@@ -42,6 +42,20 @@ class StitchTest(unittest.TestCase):
         ori = orient_stitch(a, b[:3], 1)
         self.assertGreater(np.linalg.norm(pos[-1, :3, 3] - b[-1, :3, 3]), 1)
         self.assertLess(np.linalg.norm(ori[-1, :3, 3] - b[-1, :3, 3]), 1e-4)
+
+    def test_crossed_alignment_controls(self):
+        a, b = self.a, self.b.copy()
+        b[1, 1, 3] = .3
+        p = b[:5]
+        np.testing.assert_allclose(crossed_stitch(a, p, False, False),
+                                   E.copy_on_anchors(a, b, list(range(5))), atol=1e-12)
+        np.testing.assert_allclose(crossed_stitch(a, p, True, True),
+                                   orient_stitch(a, p, 1), atol=1e-12)
+        for use_rot in (False, True):
+            for use_med in (False, True):
+                fit = crossed_stitch(a, p, use_rot, use_med)
+                np.testing.assert_array_equal(fit[:5], p)
+                self.assertTrue(np.isfinite(fit).all())
 
     def test_no_prior_endpoint_and_error_validation(self):
         a, b = self.a, self.b.copy()

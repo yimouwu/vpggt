@@ -18,6 +18,35 @@ from build_paper_panels import write_csv
 from cache_pose_subset import DATA, E, F, METRICS, PINS, read, require
 
 
+def orientation_fit(visual, supplied):
+    a, b = visual[:len(supplied)], supplied
+    i, j = np.triu_indices(len(b), 1)
+    av = np.linalg.norm(a[i, :3, 3] - a[j, :3, 3], axis=1)
+    bv = np.linalg.norm(b[i, :3, 3] - b[j, :3, 3], axis=1)
+    ok = bv >= E.EPS_T
+    if not ok.any() or (av[ok] <= 0).any():
+        raise ValueError("Unobservable scale")
+    scale = np.exp(np.median(np.log(bv[ok]) - np.log(av[ok])))
+    # Orientations constrain roll even on a line of camera centers.
+    offsets = Rotation.from_matrix(b[:, :3, :3]) * Rotation.from_matrix(a[:, :3, :3]).inv()
+    R = offsets.mean().as_matrix()
+    return scale, R
+
+
+def crossed_stitch(visual, supplied, use_orientation, use_median):
+    """Swap the rotation and scale separately, always recentering translations."""
+    xyz = visual[:len(supplied), :3, 3]
+    target = supplied[:, :3, 3]
+    pos_s, pos_R, _ = E.kabsch(xyz, target)
+    length_s, ori_R = orientation_fit(visual, supplied)
+    R = ori_R if use_orientation else pos_R
+    scale = length_s if use_median else pos_s
+    t = np.mean(target - scale * (R @ xyz.T).T, axis=0)
+    out = E.sim3_apply(visual, scale, R, t)
+    out[:len(supplied)] = supplied
+    return out
+
+
 def orient_stitch(visual, supplied, weight):
     """Fit global similarity using rotations and lengths, then edit anchors."""
     if supplied is None or len(supplied) == 0:
@@ -28,16 +57,7 @@ def orient_stitch(visual, supplied, weight):
     if not np.isfinite(supplied).all() or not np.isfinite(visual).all():
         raise ValueError("Nonfinite input")
     a, b = visual[:k], supplied
-    i, j = np.triu_indices(k, 1)
-    av = np.linalg.norm(a[i, :3, 3] - a[j, :3, 3], axis=1)
-    bv = np.linalg.norm(b[i, :3, 3] - b[j, :3, 3], axis=1)
-    ok = bv >= E.EPS_T
-    if not ok.any() or (av[ok] <= 0).any():
-        raise ValueError("Unobservable scale")
-    scale = np.exp(np.median(np.log(bv[ok]) - np.log(av[ok])))
-    # Orientations constrain roll even on a line of camera centers.
-    offsets = Rotation.from_matrix(b[:, :3, :3]) * Rotation.from_matrix(a[:, :3, :3]).inv()
-    R = offsets.mean().as_matrix()
+    scale, R = orientation_fit(visual, supplied)
     t = np.mean(b[:, :3, 3] - scale * (R @ a[:, :3, 3].T).T, axis=0)
     out = E.sim3_apply(visual, scale, R, t)
     if weight == 0:
@@ -74,6 +94,8 @@ def candidates(rgb, conditioned, supplied, k):
         require(pos is not None, "Position fit degenerate; cannot silently drop a window")
         yield "centers", pos
         yield "orientations", orient_stitch(rgb, supplied, 1.)
+        yield "centers_median_scale", crossed_stitch(rgb, supplied, False, True)
+        yield "orientations_center_scale", crossed_stitch(rgb, supplied, True, False)
 
 
 def process(base, data):
