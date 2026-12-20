@@ -145,6 +145,19 @@ dmypy.json
 # Profiling data
 .prof
 
+# Local-only agent memory & remote-SSH rules (never pushed)
+AGENTS.md
+REMOTE_SSH_RULES.md
+OUTPUTS_AND_PAPER_GUIDE.md
+CONTINUE.md
+.continue/
+
+# Paper LaTeX sources & uploaded archives (local-only working copies)
+paper/
+
+# Remote-terminal "equivalent read" log sink (SSH output capture workaround)
+logs/
+
 # Folder specific to your needs
 **/tmp/
 **/outputs/skyseg.onnx
@@ -170,3 +183,26 @@ external/
 
 example/phantom_demo/
 example/phantom_vpggt/
+
+# Private workspace material and machine-specific settings
+/.local/
+/previous_sketch_and_assets/
+/reports/
+/O(T)I_Loop/
+*.code-workspace
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Model and optimizer outputs can also be created outside output directories
+*.safetensors
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.wandb
+*.glb
+optimizer.bin
+pytorch_model*.bin
