@@ -43,6 +43,14 @@ def main():
         "--metric", default="AUC30", choices=list(LABELS)
     )
     parser.add_argument("--ymin", type=float, default=None)
+    parser.add_argument(
+        "--left-label", default="Original",
+        help="Legend label for the --left arch (no-PRC baseline).",
+    )
+    parser.add_argument(
+        "--right-label", default="+ PRC",
+        help="Legend label for the --right arch (PRC variant).",
+    )
     args = parser.parse_args()
 
     rows = load(args.csv)
@@ -160,11 +168,11 @@ def main():
     method_handles = [
         Line2D(
             [0], [0], color=colors[args.left],
-            linewidth=1.8, label="Original",
+            linewidth=1.8, label=args.left_label,
         ),
         Line2D(
             [0], [0], color=colors[args.right],
-            linewidth=1.8, label="+ PRC",
+            linewidth=1.8, label=args.right_label,
         ),
         Line2D(
             [0], [0], color="0.35", linestyle="--",
