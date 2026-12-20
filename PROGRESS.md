@@ -19,3 +19,10 @@
 - `d7a8bd99669797bc7148132b29ab23d0289d69cf` compares fixed and moving pair sets. The same indices must remain provided or missing across masks to make a fixed-pair comparison.
 - `python3 -B -m unittest discover -s tests -v` passed 14/14. On the original dev exports, `python3 -B eval/audit_prior_pairs.py --out <tmp>` checked 795 matched physical windows in 18 streams per domain, including the archived RGB-only and depth conditions. Across 976 aggregate AUC30 and directed AUC30 checks the largest error was 5.68e-14 percentage points (limit 1e-8). All 16 change decompositions passed. Two runs yielded byte-identical CSVs.
 - This is descriptive post-processing on the original dev split. Fixed pairs, sequence breakdowns and RGB-only differences complement the original metrics. Neither checkpoint was retrained. No held-out test or independent training seed is implied.
+
+## 2026-12-21 · Camera replay from cached predictions
+
+- `b3648cc8de91a051f071147bba0d4a0ff97e18ac` verifies cached poses before running geometric output controls. All commands below ran on CPU in the original Python 3.10 evaluation environment. No checkpoint was loaded for inference.
+- `python -B tests/check_cached_poses.py` passed 4/4. A synthetic nearly collinear trajectory tests sensitivity to the alignment method. The tiny random head checks the empty mask, iteration count and representation sensitivity. This test characterizes the existing head and says nothing about the frequency or effect size in a trained model.
+- `python -B eval/cache_pose_subset.py --base outputs/final_tasks_20260926T154200 --out <new-pose-dir>` verified 390 prediction hashes, seven sequences and 65 matched windows. Recovered prediction and prior errors matched within 1e-5 degrees.
+- `python -B eval/audit_cached_poses.py --base <new-pose-dir> --out <new-result-dir>` produced 12,740 window scores and 392 summaries. All 144 endpoint checks passed (maximum 2.84e-14 percentage points). Full-coverage fusion reuses the same observations. The partial controls operate on RGB predictions plus supplied prefix poses. These checks do not establish generalization, independence or a new model result.
