@@ -38,3 +38,9 @@
 - Code `6329715d10cd0d209801131dc2644b040e1ee374`. A prefix changes both the number of observations and which end of a relative pose is supplied. The new tests cover all 126 five-of-ten masks containing the reference view (21 AA, 35 AU, 35 UA and 35 UU for views 5 and 6), paired swaps, duplicate windows and invalid input metadata.
 - `python3 -B -m unittest discover -s tests -v` passed 19/19 locally. The five new tests also passed under Python 3.10 on a second CPU. With the original private archives and data, `python -B eval/replay_inputs.py --out <private-cache> --workers 4 --smoke` passed 4/4. The same command without `--smoke` passed 795/795 across 80 sequences. Each original input digest matched, including depth used for evaluation. Replayed full-trajectory prior angular errors matched all 45 pairs per window within 1e-5 degrees. The cache is private.
 - This verifies input identity and mask construction. No trained weights or evaluation definitions changed. New inference, causal interpretation and independent model generalization are separate questions.
+
+## 2026-12-22 · Physical view order
+
+- On `8e98b4b` the new test failed at import. `c6c7b70a10afffe129af5eba781f27b8ea83f846` adds a stable reference-view permutation for optional camera observations. It remaps modality subsets independently and exposes the inverse needed to score the original physical endpoints.
+- `python3 -B -m unittest discover -s tests -v` passed 23 tests. `python -B tests/test_view_order.py` also passed all four cases in each of two evaluation environments. All 1,024 ten-view masks round-trip without exposing an unobserved first camera. Empty masks preserve ordering. Invalid and duplicate indices fail.
+- This verifies indexing only. A model can depend on reference choice. Compare both image-only orders before attributing an effect to a pose measurement. Existing inference and benchmark protocols are unchanged.
